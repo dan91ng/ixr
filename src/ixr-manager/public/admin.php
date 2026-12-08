@@ -4,7 +4,7 @@ require_once __DIR__ . '/lib/user_store.php';
 require_once __DIR__ . '/lib/ix_admin_xray.php';
 $USER=getenv('IXR_ADMIN_USER') ?: 'admin';
 $PASS=getenv('IXR_ADMIN_PASSWORD') ?: 'change-me';
-$base='/opt/ixr-manager/data';
+$base=getenv('IXR_DATA') ?: '/opt/ixr-manager/data';
 $stateFile="$base/state.json";
 $outFile="$base/outbounds.json";
 $customOutFile=$outFile;
@@ -15,14 +15,66 @@ $applyStatusFile="$base/apply_status.json";
 date_default_timezone_set('Asia/Shanghai');
 
 function h($s){ return htmlspecialchars((string)$s,ENT_QUOTES,'UTF-8'); }
-function load_json($f,$d){ if(!file_exists($f)) return $d; $j=json_decode(file_get_contents($f),true); return is_array($j)?$j:$d; }
+function load_json($f,$d){ if(!file_exists($f)) return $d; $raw=@file_get_contents($f); if($raw===false){ error_clear_last(); return $d; } $j=json_decode($raw,true); return is_array($j)?$j:$d; }
 function save_json($f,$s){ file_put_contents($f,json_encode($s,JSON_UNESCAPED_UNICODE|JSON_PRETTY_PRINT)); }
 function save_state($s){ global $stateFile; save_json($stateFile,$s); }
 function save_export($s){ global $exportFile; save_json($exportFile,$s); }
 function save_custom_outbounds($s){ global $customOutFile; save_json($customOutFile,$s); }
+function lock_config_files($base){
+  $path=getenv('IXR_CONFIG_LOCK') ?: $base.'/.config.lock';
+  $handle=fopen($path,'c+');
+  if($handle===false) throw new RuntimeException('无法打开配置保存锁');
+  @chmod($path,0660);
+  if(!flock($handle,LOCK_EX)){ fclose($handle); throw new RuntimeException('无法锁定配置，请稍后重试'); }
+  return $handle;
+}
+function unlock_config_files(){
+  global $configLock;
+  if(is_resource($configLock)){ flock($configLock,LOCK_UN); fclose($configLock); }
+  $configLock=null;
+}
+function load_listener_catalog($path,$label,$legacy=false){
+  if($legacy && !file_exists($path) && !is_link($path)){
+    // Legacy IX is optional. Confirm absence in the parent directory so an
+    // inaccessible existing file is never mistaken for a fresh IXR instance.
+    $entries=@scandir(dirname($path));
+    if($entries!==false && !in_array(basename($path),$entries,true)) return [];
+    if($entries===false) error_clear_last();
+  }
+  $raw=@file_get_contents($path);
+  if($raw===false){ error_clear_last(); throw new RuntimeException($label.'无法读取，请检查文件及目录的读取权限后重试。'); }
+  try { $catalog=json_decode($raw,true,512,JSON_THROW_ON_ERROR); }
+  catch(JsonException $error){ throw new RuntimeException($label.'不是有效 JSON，请修复配置后重试。'); }
+  if(!is_array($catalog)) throw new RuntimeException($label.'格式错误。');
+  if(!$legacy && !str_starts_with(ltrim($raw),'[')) throw new RuntimeException($label.'必须是节点列表。');
+  $items=$catalog;
+  if($legacy){
+    if(intval($catalog['version'] ?? 0)!==1 || !isset($catalog['inbounds']) || !is_array($catalog['inbounds'])) throw new RuntimeException($label.'缺少有效的监听列表。');
+    $items=$catalog['inbounds'];
+    if(isset($catalog['shared_port']) && filter_var($catalog['shared_port'],FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>65535]])===false) throw new RuntimeException($label.'共享端口无效。');
+  }
+  if(!array_is_list($items)) throw new RuntimeException($label.'监听列表格式错误。');
+  foreach($items as $item){
+    if(!is_array($item)) throw new RuntimeException($label.'监听项格式错误。');
+    $port=$legacy ? ($item['port'] ?? 0) : (intval($item['probe_port'] ?? 0) ?: (intval($item['local_port'] ?? 0) ?: ($item['port'] ?? 0)));
+    if(filter_var($port,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>65535]])===false) throw new RuntimeException($label.'监听端口无效。');
+  }
+  return $catalog;
+}
+function used_listener_ports($state,$outbounds,$legacy){
+  $used=array_fill_keys([10085,10185,10198,10199],true);
+  foreach(($state['ports'] ?? []) as $item){ $used[intval($item['port'] ?? 0)]=true; }
+  foreach($outbounds as $item){ $used[intval($item['probe_port'] ?? 0) ?: (intval($item['local_port'] ?? 0) ?: intval($item['port'] ?? 0))]=true; }
+  foreach(($legacy['inbounds'] ?? []) as $item){ $used[intval($item['port'] ?? 0)]=true; }
+  $used[intval($legacy['shared_port'] ?? 10183) ?: 10183]=true;
+  return $used;
+}
 function new_uuid(){ $d=random_bytes(16); $d[6]=chr((ord($d[6])&0x0f)|0x40); $d[8]=chr((ord($d[8])&0x3f)|0x80); return vsprintf('%s%s-%s-%s-%s-%s%s%s',str_split(bin2hex($d),4)); }
 function new_rule_id(){ return 'rule-'.bin2hex(random_bytes(8)); }
-function safe_tag($name){ $tag=preg_replace('/[^A-Za-z0-9_.-]+/','-',trim((string)$name)); $tag=trim($tag,'-'); return $tag!==''?$tag:'node'; }
+function managed_outbound_tag($name){
+  if(preg_match('/^[A-Za-z0-9_.-]+$/D',$name) && trim($name,'-')===$name) return 'via-'.$name;
+  return 'via-~'.bin2hex($name).'~';
+}
 function default_smart_pools(){ return [
   ['id'=>'google','name'=>'Google智能自动','members'=>[],'keyword'=>'','builtin'=>true],
   ['id'=>'dn42','name'=>'DN42智能自动','members'=>[],'keyword'=>'DN42','builtin'=>true],
@@ -83,7 +135,7 @@ function normalize_custom_outbound($item){
     'probe_port'=>$probePort,
     'port'=>$probePort,
     'kind'=>'vmess',
-    'tag'=>'via-'.safe_tag($name),
+    'tag'=>managed_outbound_tag($name),
   ];
 }
 function normalize_custom_outbounds($items){
@@ -278,6 +330,7 @@ function vmess_link($portConfig,$export){
 }
 function section_url($section,$port=0,$params=[]){ $url='/admin.php?section='.rawurlencode($section); if($port) $url.='&port='.intval($port); foreach($params as $k=>$v){ if($v!=='' && $v!==null) $url.='&'.rawurlencode((string)$k).'='.rawurlencode((string)$v); } return $url; }
 function redirect_back($port=0,$section='ports',$params=[]){
+  unlock_config_files();
   header('Location: '.section_url($section,$port,$params));
   exit;
 }
@@ -308,18 +361,28 @@ $section=$section==='outbounds' ? 'ix-admin' : $section;
 $allowed=['dashboard','ports','usage','pools','outbounds','account','ix-admin','add-port'];
 if(!in_array($section,$allowed,true)) $section='dashboard';
 $adminCsrf=ixr_csrf_token();
+if($_SERVER['REQUEST_METHOD']!=='POST'){
+  $flash=$_SESSION['ixr_flash'] ?? null; unset($_SESSION['ixr_flash']);
+  session_write_close();
+}
 
 $syncMsg='';
 sync_outbounds($syncMsg);
+$configLock=lock_config_files($base);
 $rawState=load_json($stateFile,['ports'=>[]]);
 $state=normalize_state(load_json($stateFile,['ports'=>[]]));
 $missingRuleIds=false; foreach(($rawState['ports'] ?? []) as $rp){ foreach(($rp['rules'] ?? []) as $rr){ if(empty($rr['id'])) $missingRuleIds=true; } }
-if($missingRuleIds) save_state($state);
+if($missingRuleIds && $_SERVER['REQUEST_METHOD']!=='POST') save_state($state);
 $outs=normalize_custom_outbounds(load_json($outFile,[]));
 $localIps=discover_local_ips();
 $customOuts=$outs;
 $smartPools=$state['smart_pools'] ?? normalize_smart_pools([]);
 $export=normalize_export(load_json($exportFile,[]));
+
+// Hold the shared lock from the initial read through a local configuration
+// save. Release before delegated Python actions, which take the same lock.
+$configActions=['save_export_global','save_export_port','import_vmess','save_custom_outbound','save_pool','add_pool','delete_pool','add_port','delete_port','save_port','add_rule','save_rule','delete_rule'];
+if($_SERVER['REQUEST_METHOD']!=='POST' || !in_array($_POST['act'] ?? '',$configActions,true)) unlock_config_files();
 
 if($_SERVER['REQUEST_METHOD']==='POST' && empty($_POST['login_act'])){
   $act=$_POST['act'] ?? '';
@@ -468,9 +531,15 @@ if($_SERVER['REQUEST_METHOD']==='POST' && empty($_POST['login_act'])){
     $applyPrefix='已删除自动池：'.$poolName.'。'; $needsApply=true; $redirectSection='pools';
   }
   if($act==='add_port'){
-    $port=max(1,min(65535,intval($_POST['port'] ?? 0))); $exists=false; foreach($state['ports'] as $p){ if(intval($p['port'])===$port) $exists=true; }
-    if($port && !$exists){ $state['ports'][]=['port'=>$port,'protocol'=>'vmess','uuid'=>new_uuid(),'email'=>"ixr-$port@example.com",'default'=>'auto-fast','rules'=>[]]; $export['aliases'][(string)$port]='IXR-'.$port; save_export($export); $targetPort=$port; $applyPrefix='已添加端口 '.$port.'。'; $needsApply=true; }
-    else{ set_flash('端口添加失败','端口为空或已经存在。','warn'); redirect_back($targetPort,'add-port'); }
+    $port=filter_var($_POST['port'] ?? '',FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>65535]]);
+    if($port===false){ set_flash('端口添加失败','端口必须是 1-65535 之间的整数。','warn'); redirect_back($targetPort,'add-port'); }
+    try {
+      $listenerOutbounds=load_listener_catalog($outFile,'节点出口目录');
+      $listenerLegacy=load_listener_catalog($base.'/ix_legacy.json','旧 IX 配置',true);
+      $used=used_listener_ports($state,$listenerOutbounds,$listenerLegacy);
+    } catch(Throwable $error){ set_flash('端口添加失败','无法确认端口占用，已中止新增。'.$error->getMessage(),'warn'); redirect_back($targetPort,'add-port'); }
+    if(isset($used[$port])){ set_flash('端口添加失败','端口 '.$port.' 已被 IXR、旧 IX、节点探测监听占用或属于预留端口，请换一个。','warn'); redirect_back($targetPort,'add-port'); }
+    $state['ports'][]=['port'=>$port,'protocol'=>'vmess','uuid'=>new_uuid(),'email'=>"ixr-$port@example.com",'default'=>'auto-fast','rules'=>[]]; $export['aliases'][(string)$port]='IXR-'.$port; save_export($export); $targetPort=$port; $applyPrefix='已添加端口 '.$port.'。'; $needsApply=true;
   }
   if($act==='delete_port'){
     $deleted=false; $state['ports']=array_values(array_filter($state['ports'],function($p) use ($targetPort,&$deleted){ if(intval($p['port'])===$targetPort){ $deleted=true; return false; } return true; }));
@@ -495,6 +564,7 @@ if($_SERVER['REQUEST_METHOD']==='POST' && empty($_POST['login_act'])){
   }
   if($needsApply){
     usort($state['ports'],fn($a,$b)=>intval($a['port'])<=>intval($b['port'])); save_state($state);
+    unlock_config_files();
     schedule_apply($applyPrefix ?: '配置变更'); set_flash($applyPrefix ?: '配置已保存','已保存，Xray 正在后台应用；如果你正好在使用这个端口，最多断开几秒后会自动恢复。'); redirect_back($targetPort,$redirectSection,$redirectParams);
   }
 }
@@ -529,7 +599,10 @@ $usagePeriodRange=$usageResetAt>0 ? ('自 '.fmt_time($usageResetAt).' 起') : '�
 $activePort = isset($_GET['port']) ? intval($_GET['port']) : (count($state['ports']) ? intval($state['ports'][0]['port']) : 0);
 $activePortConfig=null; foreach($state['ports'] as $p){ if(intval($p['port'])===$activePort) $activePortConfig=$p; }
 if(!$activePortConfig && count($state['ports'])){ $activePortConfig=$state['ports'][0]; $activePort=intval($activePortConfig['port']); }
-$flash=$_SESSION['ixr_flash'] ?? null; unset($_SESSION['ixr_flash']);
+if(session_status()===PHP_SESSION_ACTIVE){
+  $flash=$_SESSION['ixr_flash'] ?? null; unset($_SESSION['ixr_flash']);
+  session_write_close();
+}
 ?><!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>线路管理</title><style>
 :root{--bg:#f4f7fb;--card:#fff;--text:#172033;--muted:#64748b;--line:#e5eaf3;--blue:#2563eb;--green:#16a34a;--red:#ef4444;--amber:#f59e0b;--shadow:0 12px 30px #1f293714}*{box-sizing:border-box}body{font-family:system-ui,-apple-system,Segoe UI,Arial,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);margin:0}.shell{min-height:100vh}.side{pointer-events:auto;position:fixed;left:0;top:0;bottom:0;width:clamp(218px,15vw,280px);z-index:2147483000;height:100vh;background:#0f172a;color:white;padding:22px 16px;display:flex;flex-direction:column;gap:18px}.brand{font-size:22px;font-weight:900}.brand small{display:block;font-size:12px;color:#94a3b8;margin-top:4px}.nav{display:grid;gap:8px}.nav form{margin:0;position:relative;z-index:2147483001}.nav a,.nav button{pointer-events:auto;position:relative;z-index:2147483002;display:block;width:100%;text-align:left;color:#dbeafe;text-decoration:none;border:0;border-radius:12px;padding:11px 12px;font:inherit;font-weight:800;background:transparent;cursor:pointer}.nav a:hover,.nav a.active,.nav button:hover,.nav button.active{background:#1e293b;color:white}.side-metrics{margin-top:auto;display:grid;gap:8px}.side-pill{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:10px 12px;font-size:13px}.side-pill b{float:right}.logout{color:#bfdbfe;text-decoration:none;font-size:13px}.main{padding:26px;width:calc(100% - clamp(218px,15vw,280px));max-width:none;margin-left:clamp(218px,15vw,280px)}.hero{background:linear-gradient(135deg,#2563eb,#7c3aed);color:white;border-radius:22px;padding:22px 24px;box-shadow:0 16px 36px #1f293722}.hero h1{margin:0 0 6px}.hero p{margin:0;color:#e0e7ff}.section{margin-top:18px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.card{background:var(--card);border:1px solid #edf1f7;border-radius:18px;padding:18px;margin:14px 0;box-shadow:var(--shadow)}.split{display:grid;grid-template-columns:minmax(420px,1fr) minmax(330px,420px);gap:16px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}label{font-weight:800;font-size:13px;color:#334155}input,textarea,select{width:100%;border:1px solid #d8deea;border-radius:12px;padding:10px 11px;margin:6px 0 11px;font-size:14px;background:white}textarea{min-height:76px;resize:vertical}.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:11px;padding:9px 13px;font-weight:900;cursor:pointer;background:var(--blue);color:white;white-space:nowrap;text-decoration:none;line-height:1.2}.btn:hover{filter:brightness(.97)}.btn.edit{background:linear-gradient(135deg,#2563eb,#7c3aed);box-shadow:0 8px 18px #2563eb28}.btn.edit:hover{filter:none;transform:translateY(-1px);box-shadow:0 10px 22px #2563eb35}.btn.red{background:var(--red)}.btn.green{background:var(--green)}.btn.ghost{background:#eef2ff;color:#3730a3}.hint{color:var(--muted);font-size:13px}.msg{white-space:pre-wrap;background:#0f172a;color:#d1fae5;border-radius:12px;padding:12px;overflow:auto;max-height:260px}.flash{border-left:6px solid var(--green)}.flash.warn{border-left-color:var(--amber)}.flash.err{border-left-color:var(--red)}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}.metric{background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:13px}.metric span{display:block;color:#64748b;font-size:12px}.metric b{font-size:24px}.metric.good b{color:#047857}.metric.warn b{color:#b45309}.metric.bad b{color:#b91c1c}.health-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}.node-card{border:1px solid var(--line);border-radius:15px;padding:13px;background:#fbfdff}.node-card.healthy{border-color:#bbf7d0;background:#f0fdf4}.node-card.warning{border-color:#fde68a;background:#fffbeb}.node-card.isolated{border-color:#fecaca;background:#fff1f2}.node-title,.rule-head{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}.status-badge{border-radius:99px;padding:4px 9px;font-size:12px;font-weight:900}.status-badge.healthy{background:#16a34a;color:white}.status-badge.warning{background:#f59e0b;color:white}.status-badge.isolated{background:#ef4444;color:white}.status-badge.unknown{background:#64748b;color:white}.node-row{display:flex;justify-content:space-between;gap:10px;border-top:1px dashed #dbe3ef;padding-top:7px;margin-top:7px;font-size:13px}.node-row span{color:#64748b}.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 16px}.tab{display:inline-flex;align-items:center;gap:7px;text-decoration:none;color:#334155;background:#e8eef8;border:1px solid #d7deeb;border-radius:13px;padding:10px 14px;font-weight:900}.tab.active{background:var(--blue);color:white;border-color:var(--blue);box-shadow:0 8px 18px #2563eb33}.tab small{font-weight:800;opacity:.75}.rule{border:1px solid var(--line);border-radius:15px;padding:14px;margin:12px 0;background:#fbfdff}.rule-actions{display:flex;gap:8px}.vmess-box{font-family:Consolas,monospace;min-height:92px}.copy-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.copy-ok{color:#16a34a;font-weight:900}.table-wrap{overflow:auto}.usage-table{width:100%;border-collapse:collapse;min-width:760px}.usage-table th,.usage-table td{padding:11px 10px;border-bottom:1px solid var(--line);text-align:left}.usage-table th{color:#475569;font-size:13px}.bar{height:9px;background:#e2e8f0;border-radius:99px;overflow:hidden;min-width:140px}.bar i{display:block;height:100%;background:linear-gradient(90deg,#2563eb,#7c3aed);border-radius:99px}.mini-list{display:flex;gap:6px;flex-wrap:wrap}.mini-pill{background:#eef2ff;color:#3730a3;border-radius:999px;padding:5px 9px;font-size:12px;font-weight:800}.embed-frame{width:100%;min-height:calc(100vh - 150px);border:0;border-radius:18px;background:white;box-shadow:var(--shadow)}@media(max-width:980px){.shell{display:block}.side{position:relative;width:auto;height:auto}.side-metrics{margin-top:0}.main{padding:16px;width:100%;margin-left:0}.split,.grid{grid-template-columns:1fr}.summary{grid-template-columns:repeat(2,1fr)}}
 .embed-frame{height:calc(100vh - 52px);min-height:720px;background:transparent;box-shadow:none}

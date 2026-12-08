@@ -58,6 +58,7 @@ main(){
   rm -rf /opt/ixr-manager; mkdir -p /opt/ixr-manager /usr/local/bin /etc/systemd/system /usr/local/etc/xray /etc/nginx/sites-available /etc/nginx/sites-enabled /etc/default
   cp -a "$SRC_DIR/src/ixr-manager/bin" "$SRC_DIR/src/ixr-manager/public" "$SRC_DIR/src/ixr-manager/data" /opt/ixr-manager/
   cp -a "$SRC_DIR/scripts/wrappers/ixr-"* /usr/local/bin/
+  install -m 0440 "$SRC_DIR/deploy/sudoers/ixr-admin-xray" /etc/sudoers.d/ixr-admin-xray
   cp -a "$SRC_DIR/deploy/systemd/"*.service "$SRC_DIR/deploy/systemd/"*.timer /etc/systemd/system/
   chmod 755 /usr/local/bin/ixr-* /opt/ixr-manager/bin/*.py
   chown -R root:www-data /opt/ixr-manager 2>/dev/null || true; chown -R www-data:www-data /opt/ixr-manager/data 2>/dev/null || true

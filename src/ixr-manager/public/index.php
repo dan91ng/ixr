@@ -243,7 +243,7 @@ $statusMessage = match ($status) {
                             <button class="btn light" type="button" onclick="copyValue('subscription-vmess',this)">复制订阅链接</button>
                         </div>
                     </div>
-                    <img src="/tutorials/v2rayn/assets/00-quick-start.svg" alt="v2rayN 四步上手">
+                    <img src="/tutorials/v2rayn/assets/00-quick-start.svg" alt="v2rayN 四步上手" loading="lazy" decoding="async">
                 </div>
                 <ol class="tutorial-steps">
                     <li><b>下载并解压</b><span>从 GitHub 官方发布页下载 Windows 64 位压缩包，完整解压后运行 v2rayN.exe。</span></li>
@@ -254,9 +254,9 @@ $statusMessage = match ($status) {
                     <li><b>关闭代理</b><span>不用时先选择“清除系统代理”，避免退出客户端后 Windows 仍保留代理设置。</span></li>
                 </ol>
                 <div class="tutorial-shots">
-                    <figure><img src="/tutorials/v2rayn/assets/02-subscription-settings.jpg" alt="v2rayN 添加订阅"><figcaption>添加订阅地址</figcaption></figure>
-                    <figure><img src="/tutorials/v2rayn/assets/03-update-subscription.jpg" alt="v2rayN 更新订阅"><figcaption>更新全部订阅</figcaption></figure>
-                    <figure><img src="/tutorials/v2rayn/assets/04-choose-node.jpg" alt="v2rayN 选择节点"><figcaption>选择活动服务器</figcaption></figure>
+                    <figure><img src="/tutorials/v2rayn/assets/02-subscription-settings.jpg" alt="v2rayN 添加订阅" width="684" height="591" loading="lazy" decoding="async"><figcaption>添加订阅地址</figcaption></figure>
+                    <figure><img src="/tutorials/v2rayn/assets/03-update-subscription.jpg" alt="v2rayN 更新订阅" width="884" height="691" loading="lazy" decoding="async"><figcaption>更新全部订阅</figcaption></figure>
+                    <figure><img src="/tutorials/v2rayn/assets/04-choose-node.jpg" alt="v2rayN 选择节点" width="886" height="693" loading="lazy" decoding="async"><figcaption>选择活动服务器</figcaption></figure>
                 </div>
                 <details class="tutorial-faq">
                     <summary>Windows 常见问题</summary>
@@ -280,7 +280,7 @@ $statusMessage = match ($status) {
                             <button class="btn light" type="button" onclick="copyValue('subscription-vmess',this)">复制订阅链接</button>
                         </div>
                     </div>
-                    <img src="/tutorials/v2rayng/assets/00-quick-start.svg" alt="v2rayNG 四步上手">
+                    <img src="/tutorials/v2rayng/assets/00-quick-start.svg" alt="v2rayNG 四步上手" loading="lazy" decoding="async">
                 </div>
                 <ol class="tutorial-steps">
                     <li><b>安装客户端</b><span>优先使用 Google Play；无法使用时，从 GitHub 官方发布页下载适合手机架构的 APK。</span></li>
@@ -291,9 +291,9 @@ $statusMessage = match ($status) {
                     <li><b>后台保活</b><span>如果经常断开，把 v2rayNG 电池策略改为“不限制”，并允许后台运行。</span></li>
                 </ol>
                 <div class="tutorial-shots">
-                    <figure><img src="/tutorials/v2rayng/assets/05-add-subscription.jpg" alt="v2rayNG 添加订阅"><figcaption>添加订阅地址</figcaption></figure>
-                    <figure><img src="/tutorials/v2rayng/assets/06-update-subscription.jpg" alt="v2rayNG 更新订阅"><figcaption>更新订阅</figcaption></figure>
-                    <figure><img src="/tutorials/v2rayng/assets/07-start-proxy.jpg" alt="v2rayNG 启动代理"><figcaption>启动并允许 VPN</figcaption></figure>
+                    <figure><img src="/tutorials/v2rayng/assets/05-add-subscription.jpg" alt="v2rayNG 添加订阅" width="915" height="1024" loading="lazy" decoding="async"><figcaption>添加订阅地址</figcaption></figure>
+                    <figure><img src="/tutorials/v2rayng/assets/06-update-subscription.jpg" alt="v2rayNG 更新订阅" width="915" height="1024" loading="lazy" decoding="async"><figcaption>更新订阅</figcaption></figure>
+                    <figure><img src="/tutorials/v2rayng/assets/07-start-proxy.jpg" alt="v2rayNG 启动代理" width="915" height="1024" loading="lazy" decoding="async"><figcaption>启动并允许 VPN</figcaption></figure>
                 </div>
                 <details class="tutorial-faq">
                     <summary>安卓常见问题</summary>

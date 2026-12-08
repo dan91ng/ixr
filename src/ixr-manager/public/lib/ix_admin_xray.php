@@ -34,9 +34,9 @@ function ixr_admin_xray_call(string $action, array $input = []): array
     return $decoded;
 }
 
-function ixr_admin_xray_panel_data(): array
+function ixr_admin_xray_panel_data(bool $includeProbes = true): array
 {
-    $result = ixr_admin_xray_call('get_data');
+    $result = ixr_admin_xray_call($includeProbes ? 'get_data' : 'get_subscription_data');
     if (($result['success'] ?? false) !== true) {
         throw new RuntimeException((string)($result['error'] ?? '无法读取 Xray 线路数据'));
     }
@@ -51,7 +51,29 @@ function ixr_admin_xray_handle_api(): never
         $input = [];
     }
     try {
-        $result = ixr_admin_xray_call((string)($_GET['api'] ?? ''), $input);
+        $action = (string)($_GET['api'] ?? '');
+        $mutations = ['edit_node', 'create_node', 'update_binding', 'add_node_from_uri',
+            'edit_client_uuid', 'delete_node', 'edit_inbound_port', 'edit_front_entry_host', 'restart_service', 'test_node_ips'];
+        if (in_array($action, $mutations, true)) {
+            if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' ||
+                !ixr_verify_csrf((string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => '页面已过期，请刷新后重试']);
+                exit;
+            }
+        }
+        // The privileged submission endpoint is only exposed via this allowlist.
+        if ($action === 'submit_task' || $action === 'refresh_probes') {
+            throw new RuntimeException('不支持的管理操作');
+        }
+        if (in_array($action, $mutations, true)) {
+            // Task payloads are JSON objects, including bodyless POST requests.
+            $result = ixr_admin_xray_call('submit_task', ['operation' => $action, 'payload' => (object)$input]);
+            http_response_code(202);
+        } else {
+            if ($action === 'task_status') $input['task_id'] = (string)($_GET['task_id'] ?? $input['task_id'] ?? '');
+            $result = ixr_admin_xray_call($action, $input);
+        }
         if (($result['success'] ?? false) !== true) {
             http_response_code(400);
         }

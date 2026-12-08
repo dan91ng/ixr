@@ -9,6 +9,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ixr_apply import managed_outbound_tag
+
 DATA = Path('/opt/ixr-manager/data')
 OUTS = DATA / 'outbounds.json'
 STATE = DATA / 'state.json'
@@ -81,6 +83,112 @@ def effective_user_status(row, used_bytes, now_text):
         return 'quota_exhausted'
     return 'active'
 
+def sampled_counters(assignment, user_totals, epoch, pending=None):
+    email = str(assignment['xray_email'] or '')
+    values = user_totals.get(email)
+    directions = ('uplink', 'downlink')
+    if not isinstance(values, dict) or not any(direction in values for direction in directions):
+        return None
+
+    previous_epoch = int(assignment['last_counter_epoch'] or 0)
+    restarted = bool(epoch and previous_epoch and epoch != previous_epoch)
+    unknown_restart = not epoch and any(
+        direction in values
+        and max(0, int(values[direction])) < max(0, int(assignment[f'last_{direction}_bytes'] or 0))
+        for direction in directions
+    )
+    restarted = restarted or unknown_restart
+    if restarted and pending is not None and not unknown_restart:
+        # A direction omitted from this sample may already have been seen
+        # during this process's unidentified interval.
+        values = dict(values)
+        for direction in directions:
+            previous_sample = pending[f'sampled_{direction}_bytes']
+            if previous_sample is not None:
+                values.setdefault(direction, previous_sample)
+    delta = 0
+    counters = []
+    for direction in directions:
+        previous = 0 if restarted else max(0, int(assignment[f'last_{direction}_bytes'] or 0))
+        current = previous
+        if direction in values:
+            current = max(0, int(values[direction]))
+            delta += current if current < previous else current - previous
+        counters.append(current)
+    if restarted and pending is not None:
+        # These bytes were already billed while the epoch was unavailable.
+        # Rebase them to the newly identified process instead of billing twice.
+        delta -= int(pending['credited_bytes'])
+    # A measured reset already starts a new baseline, even if systemd could
+    # not identify that process yet. Do not attach it to the previous epoch.
+    counter_epoch = 0 if unknown_restart else (epoch or previous_epoch)
+    return delta, *counters, counter_epoch
+
+
+def ensure_pending_counter_table(database):
+    database.execute('''
+        CREATE TABLE IF NOT EXISTS usage_counter_pending (
+            assignment_type TEXT NOT NULL CHECK (assignment_type IN ('user_ports', 'user_routes')),
+            assignment_id INTEGER NOT NULL,
+            xray_email TEXT NOT NULL,
+            last_counter_epoch INTEGER NOT NULL,
+            last_uplink_bytes INTEGER NOT NULL,
+            last_downlink_bytes INTEGER NOT NULL,
+            traffic_used_bytes INTEGER NOT NULL,
+            credited_bytes INTEGER NOT NULL CHECK (credited_bytes >= 0),
+            sampled_uplink_bytes INTEGER,
+            sampled_downlink_bytes INTEGER,
+            PRIMARY KEY (assignment_type, assignment_id)
+        )
+    ''')
+
+
+def reconcile_assignment_sample(database, assignment_type, assignment, user_totals, epoch):
+    key = (assignment_type, int(assignment['id']))
+    pending = database.execute(
+        'SELECT * FROM usage_counter_pending WHERE assignment_type = ? AND assignment_id = ?', key,
+    ).fetchone()
+    # Quota resets or reassignment can replace the baseline outside this
+    # collector. Never apply an old reconciliation credit to a new baseline.
+    fields = ('xray_email', 'last_counter_epoch', 'last_uplink_bytes', 'last_downlink_bytes', 'traffic_used_bytes')
+    if pending is not None and any(pending[field] != assignment[field] for field in fields):
+        database.execute('DELETE FROM usage_counter_pending WHERE assignment_type = ? AND assignment_id = ?', key)
+        pending = None
+    sample = sampled_counters(assignment, user_totals, epoch, pending)
+    if sample is None:
+        return None
+    delta, uplink, downlink, counter_epoch = sample
+    if not epoch and counter_epoch:
+        values = user_totals[assignment['xray_email']]
+        observed = [
+            max(0, int(values[direction])) if direction in values
+            else (pending[f'sampled_{direction}_bytes'] if pending is not None else None)
+            for direction in ('uplink', 'downlink')
+        ]
+        credited = (int(pending['credited_bytes']) if pending is not None else 0) + delta
+        database.execute('''
+            INSERT INTO usage_counter_pending (
+                assignment_type, assignment_id, xray_email, last_counter_epoch,
+                last_uplink_bytes, last_downlink_bytes, traffic_used_bytes,
+                credited_bytes, sampled_uplink_bytes, sampled_downlink_bytes
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(assignment_type, assignment_id) DO UPDATE SET
+                xray_email = excluded.xray_email,
+                last_counter_epoch = excluded.last_counter_epoch,
+                last_uplink_bytes = excluded.last_uplink_bytes,
+                last_downlink_bytes = excluded.last_downlink_bytes,
+                traffic_used_bytes = excluded.traffic_used_bytes,
+                credited_bytes = excluded.credited_bytes,
+                sampled_uplink_bytes = excluded.sampled_uplink_bytes,
+                sampled_downlink_bytes = excluded.sampled_downlink_bytes
+        ''', (*key, assignment['xray_email'], counter_epoch, uplink, downlink,
+              int(assignment['traffic_used_bytes']) + delta, credited, *observed))
+    elif pending is not None:
+        database.execute('DELETE FROM usage_counter_pending WHERE assignment_type = ? AND assignment_id = ?', key)
+    return sample
+
+
 def sync_user_accounting(
     user_totals=None,
     user_counter_epoch=0,
@@ -90,6 +198,7 @@ def sync_user_accounting(
     if not USERS_DB.is_file():
         return []
     user_totals = user_totals if isinstance(user_totals, dict) else {}
+    epoch = max(0, int(user_counter_epoch))
     now_text = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
     database = None
     changes = []
@@ -99,6 +208,7 @@ def sync_user_accounting(
         database.execute('PRAGMA foreign_keys = ON')
         database.execute('PRAGMA busy_timeout = 10000')
         database.execute('BEGIN IMMEDIATE')
+        ensure_pending_counter_table(database)
         has_routes = bool(database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_routes'").fetchone())
 
         if update_port_counters:
@@ -111,21 +221,10 @@ def sync_user_accounting(
                 '''
             ).fetchall()
             for assignment in assignments:
-                email = str(assignment['xray_email'] or '')
-                values = user_totals.get(email, {}) if isinstance(user_totals.get(email, {}), dict) else {}
-                current_uplink = max(0, int(values.get('uplink', 0)))
-                current_downlink = max(0, int(values.get('downlink', 0)))
-                previous_uplink = max(0, int(assignment['last_uplink_bytes'] or 0))
-                previous_downlink = max(0, int(assignment['last_downlink_bytes'] or 0))
-                previous_epoch = max(0, int(assignment['last_counter_epoch'] or 0))
-                if previous_epoch != int(user_counter_epoch) or current_uplink < previous_uplink:
-                    uplink_delta = current_uplink
-                else:
-                    uplink_delta = current_uplink - previous_uplink
-                if previous_epoch != int(user_counter_epoch) or current_downlink < previous_downlink:
-                    downlink_delta = current_downlink
-                else:
-                    downlink_delta = current_downlink - previous_downlink
+                sample = reconcile_assignment_sample(database, 'user_ports', assignment, user_totals, epoch)
+                if sample is None:
+                    continue
+                delta, current_uplink, current_downlink, counter_epoch = sample
                 database.execute(
                     '''
                     UPDATE user_ports
@@ -138,11 +237,11 @@ def sync_user_accounting(
                     WHERE id = ?
                     ''',
                     (
-                        max(0, uplink_delta) + max(0, downlink_delta),
+                        delta,
                         current_uplink + current_downlink,
                         current_uplink,
                         current_downlink,
-                        max(0, int(user_counter_epoch)),
+                        counter_epoch,
                         now_text,
                         int(assignment['id']),
                     ),
@@ -158,21 +257,10 @@ def sync_user_accounting(
                 '''
             ).fetchall()
             for assignment in assignments:
-                email = str(assignment['xray_email'] or '')
-                values = user_totals.get(email, {}) if isinstance(user_totals.get(email, {}), dict) else {}
-                current_uplink = max(0, int(values.get('uplink', 0)))
-                current_downlink = max(0, int(values.get('downlink', 0)))
-                previous_uplink = max(0, int(assignment['last_uplink_bytes'] or 0))
-                previous_downlink = max(0, int(assignment['last_downlink_bytes'] or 0))
-                previous_epoch = max(0, int(assignment['last_counter_epoch'] or 0))
-                if previous_epoch != int(user_counter_epoch) or current_uplink < previous_uplink:
-                    uplink_delta = current_uplink
-                else:
-                    uplink_delta = current_uplink - previous_uplink
-                if previous_epoch != int(user_counter_epoch) or current_downlink < previous_downlink:
-                    downlink_delta = current_downlink
-                else:
-                    downlink_delta = current_downlink - previous_downlink
+                sample = reconcile_assignment_sample(database, 'user_routes', assignment, user_totals, epoch)
+                if sample is None:
+                    continue
+                delta, current_uplink, current_downlink, counter_epoch = sample
                 database.execute(
                     '''
                     UPDATE user_routes
@@ -184,10 +272,10 @@ def sync_user_accounting(
                     WHERE id = ?
                     ''',
                     (
-                        max(0, uplink_delta) + max(0, downlink_delta),
+                        delta,
                         current_uplink,
                         current_downlink,
-                        max(0, int(user_counter_epoch)),
+                        counter_epoch,
                         now_text,
                         int(assignment['id']),
                     ),
@@ -222,14 +310,13 @@ def sync_user_accounting(
             changes.append((str(user['username']), previous_status, status))
 
         database.commit()
-    except Exception as exc:
+    except Exception:
         if database is not None:
             try:
                 database.rollback()
-            except Exception:
+            except sqlite3.Error:
                 pass
-        print(f'WARNING: 用户流量结算失败：{exc}')
-        changes = []
+        raise
     finally:
         if database is not None:
             database.close()
@@ -335,7 +422,7 @@ def parse_user_stats(raw):
         email, direction = match.groups()
         if not email.lower().endswith(MANAGED_EMAIL_SUFFIX):
             continue
-        users.setdefault(email, {'uplink': 0, 'downlink': 0})[direction] = max(0, int(item.get('value') or 0))
+        users.setdefault(email, {})[direction] = max(0, int(item.get('value') or 0))
     return users
 
 
@@ -438,6 +525,9 @@ def main():
     port_total_bytes = max(0, int(previous_payload.get('port_total_bytes') or 0))
     port_totals = {}
     try:
+        for outbound in outbounds:
+            if outbound.get('name'):
+                outbound['tag'] = managed_outbound_tag(str(outbound['name']).strip())
         raw_outbound_stats = parse_direction_stats(query_stats('outbound>>>'), 'outbound')
         raw_inbound_stats = parse_direction_stats(query_stats('inbound>>>'), 'inbound')
         baseline = read_json(BASELINE, {}) or {}
@@ -564,14 +654,21 @@ def main():
         payload.pop('ix_error', None)
     write_json(USAGE, payload)
     os.chmod(USAGE, 0o664)
-    changes = sync_user_accounting(
-        user_totals=user_totals,
-        user_counter_epoch=ix_user_started_at,
-        update_port_counters=ix_available,
-        update_route_counters=ix_available,
-    )
+    accounting_ok = True
+    changes = []
+    try:
+        changes = sync_user_accounting(
+            user_totals=user_totals,
+            user_counter_epoch=ix_user_started_at,
+            update_port_counters=ix_available,
+            update_route_counters=ix_available,
+        )
+    except Exception as exc:
+        accounting_ok = False
+        print(f'WARNING: 用户流量结算失败：{exc}')
     runtime_ok = synchronize_runtime('用户额度结算与运行状态核对')
-    print('OK: usage stats updated' if xray_available and ix_available else 'WARNING: usage stats partially unavailable')
+    success = xray_available and ix_available and accounting_ok and runtime_ok
+    print('OK: usage stats updated' if success else 'WARNING: usage stats update incomplete')
     print('OUTBOUND_TOTAL_BYTES:', total_bytes)
     print('PORT_TOTAL_BYTES:', port_total_bytes)
     print('IX_USER_TOTAL_BYTES:', ix_user_total_bytes)
@@ -581,7 +678,7 @@ def main():
         print('XRAY_USER_STATS_ERROR:', ix_error)
     if changes:
         print('USER_STATUS_CHANGES:', ', '.join(f'{username}:{old}->{new}' for username, old, new in changes))
-    return 0 if xray_available and ix_available and runtime_ok else 1
+    return 0 if success else 1
 
 
 if __name__ == '__main__':

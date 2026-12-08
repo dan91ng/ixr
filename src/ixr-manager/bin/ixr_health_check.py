@@ -7,8 +7,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from ixr_apply import normalize_smart_pools, smart_pool_tags
+
 DATA = Path('/opt/ixr-manager/data')
 OUTS = DATA / 'outbounds.json'
+STATE = DATA / 'state.json'
 HEALTH = DATA / 'health.json'
 APPLY = '/usr/local/bin/ixr-apply'
 TARGETS = [
@@ -227,9 +230,21 @@ def merge_status(outbound, old, now):
         'details': details,
     }
 
+
+def pool_memberships(outbounds, state, nodes):
+    # Use node names as comparison keys; the configuration generator supplies
+    # actual outbound tags but uses exactly the same member selection rules.
+    candidates = [{'name': item['name'], 'tag': item['name']} for item in outbounds]
+    return {
+        pool['id']: smart_pool_tags(candidates, pool, nodes=nodes)
+        for pool in normalize_smart_pools(state.get('smart_pools'))
+    }
+
+
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
     outbounds = read_json(OUTS, [])
+    state = read_json(STATE, {})
     health = read_json(HEALTH, {})
     old_nodes = health.get('nodes', {}) if isinstance(health.get('nodes'), dict) else {}
     old_isolated = sorted(
@@ -253,6 +268,11 @@ def main():
         name for name, node in new_nodes.items()
         if node.get('status') == 'isolated'
     )
+    # Persist the request before applying: failures, timeouts and interruptions
+    # must be retried even when the next probe reports the same node statuses.
+    pools_changed = pool_memberships(outbounds, state, old_nodes) != pool_memberships(outbounds, state, new_nodes)
+    membership_changed = old_isolated != new_isolated or pools_changed
+    apply_pending = bool(health.get('apply_pending')) or membership_changed
     result = {
         'updated_at': now,
         'fail_threshold': FAIL_THRESHOLD,
@@ -260,6 +280,7 @@ def main():
         'targets': TARGETS,
         'dn42_targets': DN42_TARGETS,
         'nodes': new_nodes,
+        'apply_pending': apply_pending,
     }
     write_json(HEALTH, result)
     os.chmod(HEALTH, 0o664)
@@ -271,13 +292,17 @@ def main():
             f"recover={node['success_count']} latency={node['latency']} tcp={node.get('tcp_latency')}"
         )
 
-    if old_isolated != new_isolated:
-        print('POOL_CHANGED: applying xray config')
+    if apply_pending:
+        print('POOL_CHANGED: applying xray config' if membership_changed else 'POOL_RETRY: applying xray config')
         applied = subprocess.run(
             [APPLY], text=True, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=60,
         )
         print(applied.stdout)
+        if applied.returncode == 0:
+            result['apply_pending'] = False
+            write_json(HEALTH, result)
+            os.chmod(HEALTH, 0o664)
         return applied.returncode
     return 0
 

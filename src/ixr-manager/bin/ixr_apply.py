@@ -2,12 +2,15 @@
 import json
 import os
 import copy
+import hashlib
 import re
 import sqlite3
 import subprocess
 import sys
 import uuid
 import shutil
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,6 +49,88 @@ def write_json(path, data):
     tmp = Path(str(path) + '.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     os.replace(tmp, path)
+
+
+@contextmanager
+def config_file_lock(state_path=None):
+    """Serialize canonical JSON read/modify/write with the PHP admin page.
+
+    Release before calling apply subprocesses, which acquire this same lock
+    to read and normalize the canonical files.
+    """
+    path = Path(os.environ.get('IXR_CONFIG_LOCK') or str(Path(state_path or STATE).parent / '.config.lock'))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o660)
+    with os.fdopen(descriptor, 'r+b') as handle:
+        os.chmod(path, 0o660)
+        try:
+            shutil.chown(path, 'www-data', 'www-data')
+        except (OSError, LookupError, ImportError):
+            pass
+        if os.name == 'nt':
+            import msvcrt
+            # LockFile byte ranges interoperate with PHP's Windows flock.
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (13, 36):
+                        raise
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def load_state():
+    saved = read_json(STATE, None)
+    return normalize_state(default_state() if saved is None else saved)
+
+
+def exit_probe_fingerprint(outbound):
+    value = normalize_managed_outbound(outbound)
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def probe_runtime_state(state_path=None):
+    path = Path(state_path or STATE).parent / 'probe_runtime.json'
+    value = read_json(path, {})
+    if not isinstance(value, dict) or not isinstance(value.get('nodes'), dict) or not value.get('generation'):
+        return {'ready': False, 'generation': '', 'nodes': {}}
+    return value
+
+
+def begin_probe_runtime_update():
+    # Call while holding the service-application locks, before touching Xray.
+    # The generation also invalidates probes that started before this apply.
+    generation = uuid.uuid4().hex
+    with config_file_lock():
+        path = STATE.parent / 'probe_runtime.json'
+        write_json(path, {'generation': generation, 'ready': False, 'nodes': {}})
+        os.chmod(path, 0o600)
+    return generation
+
+
+def confirm_probe_runtime(generation, outbounds):
+    # Publish the catalog used to build this successful runtime configuration,
+    # never a fresh read of canonical files that may already contain more edits.
+    nodes = {item['name']: exit_probe_fingerprint(item) for item in managed_outbounds(outbounds)}
+    with config_file_lock():
+        if probe_runtime_state().get('generation') != generation:
+            return
+        path = STATE.parent / 'probe_runtime.json'
+        write_json(path, {'generation': generation, 'ready': True, 'nodes': nodes})
+        os.chmod(path, 0o600)
 
 
 def active_ixr_port_assignments():
@@ -138,12 +223,14 @@ def active_ix_assignments():
     for row in rows:
         email = str(row['xray_email'] or '').strip()
         user_id = str(row['uuid'] or '').strip()
-        route_code = str(row['outbound_tag'] or row['route_code'] or '').strip()
-        if not email.lower().endswith(MANAGED_EMAIL_SUFFIX) or not user_id or not route_code:
+        route_code = str(row['route_code'] or '').strip()
+        outbound_tag = str(row['outbound_tag'] or '').strip()
+        if not email.lower().endswith(MANAGED_EMAIL_SUFFIX) or not user_id or not (route_code or outbound_tag):
             raise RuntimeError(f"IX 线路授权 #{int(row['assignment_id'])} 的凭证不完整")
         assignments.append({
             'assignment_id': int(row['assignment_id']),
-            'route_code': route_code,
+            'route_code': route_code or outbound_tag,
+            'outbound_tag': outbound_tag,
             'uuid': user_id,
             'email': email,
             'status': effective_user_status(row, int(row['traffic_used_bytes'] or 0), now),
@@ -176,14 +263,27 @@ def normalize_ix_legacy(value):
     }
 
 
-def route_outbound_tag(route_code, name_to_tag):
+def route_outbound_tag(route_code, name_to_tag, outbound_tag=None):
     route_code = str(route_code or '').strip()
-    tag = name_to_tag.get(route_code)
-    if not tag and route_code.startswith('via-') and route_code in name_to_tag.values():
-        tag = route_code
-    if not tag:
-        raise RuntimeError(f'IX 线路 {route_code or "<empty>"} 在 Xray 出口目录中不存在')
-    return tag
+    outbound_tag = str(outbound_tag or '').strip()
+    if route_code in name_to_tag and outbound_tag == 'via-' + safe_tag(route_code):
+        return name_to_tag[route_code]
+    # Explicit tags must not be reinterpreted as a different node's name.
+    # route_code retains name-first lookup for catalogs storing node names.
+    if outbound_tag and outbound_tag in name_to_tag.values():
+        return outbound_tag
+    for reference in (outbound_tag, route_code):
+        if reference in name_to_tag:
+            return name_to_tag[reference]
+        if reference.startswith('via-'):
+            if reference in name_to_tag.values():
+                return reference
+            matches = [tag for name, tag in name_to_tag.items() if reference == 'via-' + safe_tag(name)]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                raise RuntimeError(f'IX 线路标签 {reference} 对应多个出口，请使用线路名称')
+    raise RuntimeError(f'IX 线路 {route_code or outbound_tag or "<empty>"} 在 Xray 出口目录中不存在')
 
 
 def normalize_legacy_rule(rule, name_to_tag, migrated_tags=None):
@@ -210,7 +310,7 @@ def normalize_legacy_rule(rule, name_to_tag, migrated_tags=None):
             clean['inboundTag'] = list(migrated_tags)
     outbound_tag = str(clean.get('outboundTag') or '').strip()
     if outbound_tag and outbound_tag not in {'direct', 'block', 'dns-out'}:
-        clean['outboundTag'] = route_outbound_tag(outbound_tag, name_to_tag)
+        clean['outboundTag'] = route_outbound_tag('', name_to_tag, outbound_tag=outbound_tag)
     return clean
 
 
@@ -282,14 +382,14 @@ def append_unified_ix(inbounds, rules, name_to_tag, legacy, assignments):
             'outboundTag': route_outbound_tag(route['route_code'], name_to_tag),
             'ruleTag': f"旧 IX 用户 -> {route['route_code']}",
         })
+    # Keep assigned routes while access is blocked so runtime reactivation can
+    # restore the client without losing its exit to the shared direct fallback.
     for assignment in assignments:
-        if assignment.get('status') != 'active':
-            continue
         rules.append({
             'type': 'field',
             'inboundTag': [shared_tag],
             'user': [assignment['email']],
-            'outboundTag': route_outbound_tag(assignment['route_code'], name_to_tag),
+            'outboundTag': route_outbound_tag(assignment['route_code'], name_to_tag, assignment.get('outbound_tag')),
             'ruleTag': f"IXR 用户线路 #{assignment['assignment_id']} -> {assignment['route_code']}",
         })
     for rule in legacy.get('global_rules', []):
@@ -365,6 +465,14 @@ def safe_tag(name):
     return tag or 'node'
 
 
+def managed_outbound_tag(name):
+    if name == safe_tag(name):
+        return 'via-' + name
+    # '~' is outside the legacy tag alphabet. Encoding preserves the full name and
+    # keeps these tags distinct even when Xray treats a balancer selector as a prefix.
+    return f"via-~{name.encode('utf-8').hex()}~"
+
+
 def port_out_tag(port, base_tag):
     return f'p{int(port)}-{base_tag}'
 
@@ -421,7 +529,7 @@ def normalize_managed_outbound(item):
         'probe_port': probe_port,
         'port': probe_port,
         'kind': 'vmess',
-        'tag': 'via-' + safe_tag(name),
+        'tag': managed_outbound_tag(name),
     }
     return clean
 
@@ -637,9 +745,10 @@ def split_items(text):
     return [item.strip() for item in raw if item.strip()]
 
 
-def healthy_names(outbounds):
-    health = read_json(HEALTH, {}) or {}
-    nodes = health.get('nodes', {}) if isinstance(health.get('nodes'), dict) else {}
+def healthy_names(outbounds, nodes=None):
+    if nodes is None:
+        health = read_json(HEALTH, {}) or {}
+        nodes = health.get('nodes', {}) if isinstance(health.get('nodes'), dict) else {}
     names = []
     for outbound in outbounds:
         node = nodes.get(outbound['name'], {})
@@ -671,15 +780,16 @@ def smart_pool_outbounds(outbounds, pool):
     return candidates
 
 
-def smart_pool_tags(outbounds, pool, port=None):
-    health = read_json(HEALTH, {}) or {}
-    nodes = health.get('nodes', {}) if isinstance(health.get('nodes'), dict) else {}
+def smart_pool_tags(outbounds, pool, port=None, nodes=None):
+    if nodes is None:
+        health = read_json(HEALTH, {}) or {}
+        nodes = health.get('nodes', {}) if isinstance(health.get('nodes'), dict) else {}
     candidates = smart_pool_outbounds(outbounds, pool)
     is_dn42_pool = pool.get('name') == SMART_DN42_OUTBOUND or str(pool.get('keyword', '')).strip().upper() == 'DN42'
     if is_dn42_pool:
         preferred = [outbound for outbound in candidates if nodes.get(outbound['name'], {}).get('status') == 'healthy']
     else:
-        healthy = set(healthy_names(outbounds))
+        healthy = set(healthy_names(outbounds, nodes))
         preferred = [outbound for outbound in candidates if outbound['name'] in healthy]
     if not preferred and is_dn42_pool:
         preferred = [outbound for outbound in candidates if nodes.get(outbound['name'], {}).get('status') != 'isolated']
@@ -711,11 +821,19 @@ def build_config(state, outbounds, ixr_port_assignments=None, ix_legacy=None, ix
     pool_by_name = {pool['name']: pool for pool in smart_pools}
     dn42_pool = pool_by_name.get(SMART_DN42_OUTBOUND)
 
-    xouts = []
+    # Xray uses its first outbound when no routing rule matches.
+    block = {'tag': 'block', 'protocol': 'blackhole'}
+    xouts = [] if outbounds else [block]
     for outbound in outbounds:
         xouts.append(xray_outbound(outbound, outbound['tag']))
         for port_config in ports:
             xouts.append(xray_outbound(outbound, port_out_tag(port_config['port'], outbound['tag'])))
+    if outbounds:
+        xouts.append(block)
+    xouts.extend([
+        {'tag': 'direct', 'protocol': 'freedom'},
+        {'tag': 'dns-out', 'protocol': 'dns'},
+    ])
     local_ip_port_tags = set()
     for port_config in ports:
         port = port_config['port']
@@ -787,15 +905,11 @@ def build_config(state, outbounds, ixr_port_assignments=None, ix_legacy=None, ix
             local_ip = local_ip_from_outbound(outbound_name) if is_local_ip_outbound(outbound_name) else ''
             domains = split_items(rule_config.get('domains', ''))
             ips = split_items(rule_config.get('ips', ''))
-            # UI uses '*' to mean match all. Xray does not accept '*' as an IP/domain
-            # address, so omit domain/ip fields and keep only inboundTag + outbound.
-            wildcard_all = ('*' in domains) or ('*' in ips)
-            domains = [item for item in domains if item != '*']
-            ips = [item for item in ips if item != '*']
-            # Empty domain/IP fields in a port route rule mean match-all for that inbound.
-            # This is how the Web UI stores an "all" rule after removing the invalid '*'.
-            match_all = wildcard_all or (not domains and not ips)
-            if (base_tag or smart_pool or local_ip) and (match_all or domains or ips):
+            # A wildcard in either field means match all traffic on this inbound.
+            if '*' in domains or '*' in ips:
+                domains = []
+                ips = []
+            if base_tag or smart_pool or local_ip:
                 route_rule = {'type': 'field', 'inboundTag': [inbound_tag], 'ruleTag': rule_config.get('name') or '?????'}
                 if smart_pool:
                     pool_balancer_tag = ensure_smart_pool_balancer(smart_pool)
@@ -847,6 +961,14 @@ def build_config(state, outbounds, ixr_port_assignments=None, ix_legacy=None, ix
         'inbounds': inbounds,
         'outbounds': xouts,
     }
+    if not outbounds:
+        # An empty catalog can result from deleting the last managed exit.
+        for rule in rules:
+            if 'balancerTag' in rule:
+                del rule['balancerTag']
+                rule['outboundTag'] = 'block'
+        balancers.clear()
+        del config['observatory']
     if isinstance(summary, dict):
         summary.update(ix_summary)
         summary['ixr_managed_clients'] = sum(1 for item in ixr_port_assignments if item.get('status') == 'active')
@@ -880,28 +1002,34 @@ def restore_xray_config(rollback_config, had_current_config, service_was_active)
     return True
 
 
+@contextmanager
+def service_apply_lock():
+    """Serialize full applies with dynamic changes and runtime user sync."""
+    import fcntl
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for filename in ('ixr-admin-apply.lock', 'ixr-runtime-sync.lock'):
+            path = Path('/run/lock') / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            handle = stack.enter_context(os.fdopen(descriptor, 'r+'))
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
-    state = normalize_state(read_json(STATE, None) or default_state())
-    if not state['ports']:
-        state = normalize_state(default_state())
-    outbounds = discover_outbounds()
-    write_json(STATE, state)
-    write_json(OUTS, managed_outbounds(outbounds))
+    probe_generation = begin_probe_runtime_update()
+    with config_file_lock():
+        state = load_state()
+        outbounds = discover_outbounds()
+        write_json(STATE, state)
+        write_json(OUTS, managed_outbounds(outbounds))
+        ix_legacy = read_json(IX_LEGACY, {}) or {}
     ixr_port_assignments = active_ixr_port_assignments()
-    ix_legacy = read_json(IX_LEGACY, {}) or {}
     ix_assignments = active_ix_assignments()
     ix_summary = {}
     cfg = build_config(state, outbounds, ixr_port_assignments, ix_legacy, ix_assignments, ix_summary)
-    if not outbounds:
-        # Empty is a valid catalog after deleting the final exit. Fail closed:
-        # do not fall back to direct traffic from auto-pool rules.
-        for rule in cfg.get('routing', {}).get('rules', []):
-            if 'balancerTag' in rule:
-                rule.pop('balancerTag')
-                rule['outboundTag'] = 'blocked'
-        cfg.get('routing', {})['balancers'] = []
-        cfg.pop('observatory', None)
     XRAY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     staged_config = Path(str(XRAY_CONFIG) + '.ixr-stage.json')
     rollback_config = Path(str(XRAY_CONFIG) + '.ixr-rollback')
@@ -927,19 +1055,6 @@ def main():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode == 0
-    subprocess.run(['systemctl', 'daemon-reload'], check=False)
-    enabled = subprocess.run(
-        ['systemctl', 'enable', XRAY_SERVICE],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    if enabled.returncode != 0:
-        print(enabled.stdout)
-        if changed:
-            restore_xray_config(rollback_config, had_current_config, service_was_active)
-        return enabled.returncode
-
     action = 'restart' if changed else 'start'
     started = subprocess.run(
         ['systemctl', action, XRAY_SERVICE],
@@ -965,6 +1080,7 @@ def main():
         shutil.chown(OUTS, 'www-data', 'www-data')
     except Exception:
         pass
+    confirm_probe_runtime(probe_generation, outbounds)
     print('OK: Xray 配置已生成并重启' if changed else 'OK: Xray 配置无需变更')
     print('PORTS:', ', '.join(str(port['port']) for port in state['ports']))
     print('AUTO_POOL:', ', '.join(healthy_tags(outbounds)))
@@ -980,4 +1096,5 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    with service_apply_lock():
+        raise SystemExit(main())

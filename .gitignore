@@ -22,3 +22,5 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+node_modules/
+src/ixr-manager/data/admin_jobs/

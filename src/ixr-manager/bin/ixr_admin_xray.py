@@ -3,6 +3,8 @@ import base64
 import copy
 import fcntl
 import grp
+import hashlib
+import ipaddress
 import json
 import os
 import pwd
@@ -15,7 +17,12 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
+
+from ixr_apply import (config_file_lock, exit_probe_fingerprint, managed_outbound_tag,
+                       normalize_smart_pools, probe_runtime_state, route_outbound_tag)
+from ixr_admin_jobs import JobQueue
 
 DATA = Path(os.environ.get('IXR_ADMIN_DATA', '/opt/ixr-manager/data'))
 OUTBOUNDS = Path(os.environ.get('IXR_ADMIN_OUTBOUNDS', str(DATA / 'outbounds.json')))
@@ -28,9 +35,16 @@ LOCK_FILE = Path(os.environ.get('IXR_ADMIN_LOCK', '/run/lock/ixr-admin-xray.lock
 VISIBILITY_FILE = Path(os.environ.get('IXR_ADMIN_VISIBILITY', '/var/lib/v2ray-panel/node_visibility.json'))
 FRONT_HOST_FILE = Path(os.environ.get('IXR_ADMIN_FRONT_HOST', '/var/lib/v2ray-panel/front_entry_host'))
 NODE_IP_CACHE = Path(os.environ.get('IXR_ADMIN_NODE_IP_CACHE', '/tmp/v2ray_node_ips.json'))
+PROBE_CACHE = Path(os.environ.get('IXR_ADMIN_PROBE_CACHE', str(DATA / 'admin_probes.json')))
+JOBS_DIR = Path(os.environ.get('IXR_ADMIN_JOBS', str(DATA / 'admin_jobs')))
+PROBE_TTL = 60
+EXIT_PROBE_TTL = 300
+PROGRESS = ContextVar('ixr_admin_progress', default=None)
 MANAGED_EMAIL_SUFFIX = '@ixr.local'
 SHARED_TAG = 'mixed'
 DEFAULT_SHARED_PORT = 10183
+FILE_WRITE_JOURNAL = ContextVar('ixr_admin_file_writes', default=None)
+MISSING = object()
 
 
 def read_json(path, default=None):
@@ -74,6 +88,9 @@ def atomic_write_bytes(path, payload, mode, uid, gid):
         os.chmod(temporary, mode)
         os.chown(temporary, uid, gid)
         os.replace(temporary, path)
+        journal = FILE_WRITE_JOURNAL.get()
+        if journal is not None:
+            journal[path] = payload
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -98,54 +115,105 @@ def snapshot_files(paths):
     return snapshot
 
 
-def restore_files(snapshot):
+def rollback_json_list(before, written, current, collection):
+    versions = (before, written, current)
+    fields = {
+        'outbounds': ('name',), 'ports': ('port',), 'rules': ('id', 'name', 'outbound'),
+        'smart_pools': ('id', 'name'), 'inbounds': ('tag',), 'clients': ('email', 'id'),
+        'routes': ('route_code',), 'legacy_routes': ('route_code', 'email'),
+    }.get(collection, ('id', 'name'))
+    for field in fields:
+        if not all(all(isinstance(item, dict) and field in item for item in items) for items in versions):
+            continue
+        keys = [[json.dumps(item[field], sort_keys=True) for item in items] for items in versions]
+        if all(len(set(order)) == len(order) for order in keys):
+            if collection == 'rules' and field == 'outbound' and len(before) == len(written):
+                # Renaming an older rule's exit changes its only available key.
+                # Our mutation keeps rule order and all other fields intact.
+                def other_fields(item):
+                    return {key: value for key, value in item.items() if key != 'outbound'}
+                if all(other_fields(old) == other_fields(new) for old, new in zip(before, written)):
+                    keys[0] = keys[1]
+            break
+    else:
+        # Older rules may have no ID or unique name. Match unchanged values,
+        # keeping occurrence numbers so identical entries are not collapsed.
+        keys = []
+        for items in versions:
+            counts, order = {}, []
+            for item in items:
+                value = json.dumps(item, sort_keys=True)
+                counts[value] = counts.get(value, 0) + 1
+                order.append((value, counts[value]))
+            keys.append(order)
+    before_keys, written_keys, current_keys = keys
+    maps = [dict(zip(order, items)) for order, items in zip(keys, versions)]
+    restored = {}
+    for key in dict.fromkeys(before_keys + written_keys + current_keys):
+        value = rollback_json_changes(*(items.get(key, MISSING) for items in maps))
+        if value is not MISSING:
+            restored[key] = value
+    order = [key for key in current_keys if key in restored]
+    for index, key in enumerate(before_keys):
+        if key not in restored or key in order:
+            continue
+        following = next((item for item in before_keys[index + 1:] if item in order), None)
+        preceding = next((item for item in reversed(before_keys[:index]) if item in order), None)
+        position = order.index(following) if following is not None else (order.index(preceding) + 1 if preceding is not None else len(order))
+        order.insert(position, key)
+    return [restored[key] for key in order]
+
+
+def rollback_json_changes(before, written, current, collection=None):
+    """Undo our changes while retaining values independently changed afterward."""
+    if before == written:
+        return current
+    if current == written:
+        return before
+    if all(isinstance(value, dict) for value in (before, written, current)):
+        restored = dict(current)
+        for key in before.keys() | written.keys():
+            value = rollback_json_changes(before.get(key, MISSING), written.get(key, MISSING), current.get(key, MISSING), key)
+            if value is MISSING:
+                restored.pop(key, None)
+            else:
+                restored[key] = value
+        return restored
+    if all(isinstance(value, list) for value in (before, written, current)):
+        return rollback_json_list(before, written, current, collection)
+    return current
+
+
+def restore_files(snapshot, written=None):
+    with config_file_lock(STATE):
+        restore_files_locked(snapshot, written)
+
+
+def restore_files_locked(snapshot, written=None):
     for path, item in snapshot.items():
+        if written is not None:
+            if path not in written:
+                continue
+            current = path.read_bytes() if path.exists() else None
+            if current != written[path]:
+                if current is None or item is None:
+                    continue
+                try:
+                    before_json = json.loads(item[0])
+                    written_json = json.loads(written[path])
+                    current_json = json.loads(current)
+                except (ValueError, UnicodeError):
+                    continue
+                restored = rollback_json_changes(before_json, written_json, current_json, path.stem)
+                if restored != current_json:
+                    stat = path.stat()
+                    write_json(path, restored, (stat.st_mode & 0o777, stat.st_uid, stat.st_gid))
+                continue
         if item is None:
             path.unlink(missing_ok=True)
             continue
         payload, mode, uid, gid = item
         atomic_write_bytes(path, payload, mode, uid, gid)
-
-
-def snapshot_database():
-    if not USERS_DB.is_file():
-        return None
-    stat = USERS_DB.stat()
-    descriptor, name = tempfile.mkstemp(prefix='ixr-admin-users-', suffix='.db')
-    os.close(descriptor)
-    path = Path(name)
-    source = sqlite3.connect(USERS_DB, timeout=30)
-    target = sqlite3.connect(path, timeout=30)
-    try:
-        source.backup(target)
-        target.commit()
-    finally:
-        target.close()
-        source.close()
-    os.chmod(path, 0o600)
-    return path, stat.st_mode & 0o777, stat.st_uid, stat.st_gid
-
-
-def restore_database(snapshot):
-    if snapshot is None:
-        return
-    path, mode, uid, gid = snapshot
-    source = sqlite3.connect(path, timeout=30)
-    target = sqlite3.connect(USERS_DB, timeout=30)
-    try:
-        source.backup(target)
-        target.commit()
-        target.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-    finally:
-        target.close()
-        source.close()
-    os.chmod(USERS_DB, mode)
-    os.chown(USERS_DB, uid, gid)
-
-
-def cleanup_database_snapshot(snapshot):
-    if snapshot is not None:
-        snapshot[0].unlink(missing_ok=True)
 
 
 def safe_tag(name):
@@ -281,6 +349,15 @@ def route_by_code(routes, route_code):
     return None
 
 
+def smart_pool_names(state):
+    return {pool['name'] for pool in normalize_smart_pools(state.get('smart_pools'))}
+
+
+def validate_node_pool_name(name, state):
+    if name in smart_pool_names(state):
+        raise RuntimeError('节点名称已被自动出口池使用，请换一个名称')
+
+
 def route_assignments(route_code, outbound_tag):
     if not USERS_DB.is_file():
         return 0
@@ -298,10 +375,46 @@ def route_assignments(route_code, outbound_tag):
         database.close()
 
 
-def deactivate_route_assignments(route_code, outbound_tag):
-    if not USERS_DB.is_file():
-        return 0
+def restore_route_assignments(assignments, deactivated_at, audit_id):
     database = sqlite3.connect(USERS_DB, timeout=30)
+    try:
+        database.execute('BEGIN IMMEDIATE')
+        for assignment in assignments:
+            previous_unassigned_at = assignment['unassigned_at']
+            expected_unassigned_at = previous_unassigned_at if previous_unassigned_at is not None else deactivated_at
+            # Restore only fields changed by this deletion. Concurrent traffic
+            # counters and newer timestamps must survive compensation.
+            database.execute(
+                '''
+                UPDATE user_routes
+                SET active = 1, unassigned_at = ?,
+                    updated_at = CASE WHEN updated_at = ? THEN ? ELSE updated_at END
+                WHERE id = ? AND active = 0 AND unassigned_at IS ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM user_routes current
+                      WHERE current.user_id = user_routes.user_id
+                        AND current.route_code = user_routes.route_code AND current.active = 1
+                  )
+                ''',
+                (previous_unassigned_at, deactivated_at, assignment['updated_at'],
+                 assignment['id'], expected_unassigned_at),
+            )
+        if audit_id is not None:
+            database.execute('DELETE FROM audit_logs WHERE id = ?', (audit_id,))
+        database.commit()
+    except Exception:
+        database.rollback()
+        raise
+    finally:
+        database.close()
+
+
+def deactivate_route_assignments(route_code, outbound_tag):
+    """Commit deactivation and return its count and optional rollback callback."""
+    if not USERS_DB.is_file():
+        return 0, None
+    database = sqlite3.connect(USERS_DB, timeout=30)
+    database.row_factory = sqlite3.Row
     database.execute('PRAGMA foreign_keys = ON')
     database.execute('PRAGMA busy_timeout = 30000')
     now_text = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -310,7 +423,14 @@ def deactivate_route_assignments(route_code, outbound_tag):
         has_routes = bool(database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_routes'").fetchone())
         if not has_routes:
             database.commit()
-            return 0
+            return 0, None
+        assignments = database.execute(
+            '''
+            SELECT id, unassigned_at, updated_at FROM user_routes
+            WHERE active = 1 AND (route_code = ? OR outbound_tag IN (?, ?))
+            ''',
+            (route_code, route_code, outbound_tag),
+        ).fetchall()
         cursor = database.execute(
             '''
             UPDATE user_routes
@@ -320,17 +440,20 @@ def deactivate_route_assignments(route_code, outbound_tag):
             (now_text, now_text, route_code, route_code, outbound_tag),
         )
         count = max(0, int(cursor.rowcount or 0))
+        audit_id = None
         has_audit = bool(database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_logs'").fetchone())
         if has_audit and count:
-            database.execute(
+            audit = database.execute(
                 '''
                 INSERT INTO audit_logs(actor, action, target_type, target_id, details_json, success, created_at)
                 VALUES ('ix-admin', 'route_assignments_deactivated', 'ix_route', NULL, ?, 1, ?)
                 ''',
                 (json.dumps({'route_code': route_code, 'assignments': count}, ensure_ascii=False), now_text),
             )
+            audit_id = audit.lastrowid
         database.commit()
-        return count
+        rollback = (lambda: restore_route_assignments(assignments, now_text, audit_id)) if count else None
+        return count, rollback
     except Exception:
         database.rollback()
         raise
@@ -343,10 +466,10 @@ def route_network(legacy):
     return str((inbound.get('streamSettings') or {}).get('network') or 'tcp')
 
 
-def next_probe_port(outbounds, state, legacy):
+def used_listener_ports(outbounds, state, legacy, exclude_outbound=None):
     used = {10085, 10185, 10198, 10199}
     for item in outbounds:
-        if isinstance(item, dict):
+        if isinstance(item, dict) and item is not exclude_outbound:
             try:
                 used.add(int(item.get('probe_port') or item.get('port') or 0))
             except Exception:
@@ -363,14 +486,30 @@ def next_probe_port(outbounds, state, legacy):
                 used.add(int(item.get('port') or 0))
             except Exception:
                 pass
+    used.add(int(legacy.get('shared_port') or DEFAULT_SHARED_PORT))
+    return used
+
+
+def next_probe_port(outbounds, state, legacy, exclude_outbound=None):
+    used = used_listener_ports(outbounds, state, legacy, exclude_outbound)
     for port in range(31200, 32000):
         if port not in used:
             return port
     raise RuntimeError('没有可用的 Xray 本地探测端口')
 
 
-def normalize_managed_outbound(item):
-    name = validate_name(item.get('name'))
+def select_probe_port(value, outbounds, state, legacy, exclude_outbound=None):
+    if str(value or '').strip() in {'', '0'}:
+        return next_probe_port(outbounds, state, legacy, exclude_outbound)
+    port = validate_port(value, '本地探测端口')
+    if port in used_listener_ports(outbounds, state, legacy, exclude_outbound):
+        raise RuntimeError(f'本地探测端口 {port} 已被占用或为项目预留端口')
+    return port
+
+
+def normalize_managed_outbound(item, existing_name=None):
+    value = str(item.get('name') or '').strip()
+    name = validate_existing_name(value) if existing_name is not None and value == existing_name else validate_name(value)
     address = validate_address(item.get('address'))
     remote_port = validate_port(item.get('remote_port') or item.get('server_port'), '远端端口')
     probe_port = validate_port(item.get('probe_port') or item.get('port'), '本地探测端口')
@@ -395,7 +534,7 @@ def normalize_managed_outbound(item):
         'probe_port': probe_port,
         'port': probe_port,
         'kind': 'vmess',
-        'tag': 'via-' + safe_tag(name),
+        'tag': managed_outbound_tag(name),
     }
 
 
@@ -448,6 +587,10 @@ def update_state_references(state, old_name, new_name=None):
             pool['members'] = [item for item in members if item != old_name]
         else:
             pool['members'] = list(dict.fromkeys(new_name if item == old_name else item for item in members))
+    # Port routing resolves pools before nodes. A colliding name identifies the
+    # pool here, while its members above still identify individual nodes.
+    if old_name in smart_pool_names(state):
+        return
     for port_config in state.get('ports') or []:
         if not isinstance(port_config, dict):
             continue
@@ -461,6 +604,36 @@ def update_state_references(state, old_name, new_name=None):
                 rule['outbound'] = new_name
             retained.append(rule)
         port_config['rules'] = retained
+
+
+def update_legacy_rule_outbounds(legacy, outbounds, old_name, new_tag=None):
+    """Rewrite or remove rules targeting a node in the original catalog."""
+    name_to_tag = {
+        str(item['name']): managed_outbound_tag(str(item['name']))
+        for item in outbounds if isinstance(item, dict) and item.get('name')
+    }
+    old_tag = name_to_tag.get(old_name)
+    if old_tag is None:
+        return
+    retained = []
+    for rule in legacy.get('global_rules') or []:
+        retained.append(rule)
+        if not isinstance(rule, dict):
+            continue
+        reference = str(rule.get('outboundTag') or '').strip()
+        if not reference or reference in {'direct', 'block', 'dns-out'}:
+            continue
+        try:
+            resolved = route_outbound_tag('', name_to_tag, outbound_tag=reference)
+        except RuntimeError:
+            # Leave unrelated invalid references for normal config validation.
+            continue
+        if resolved == old_tag:
+            if new_tag is None:
+                retained.pop()
+            else:
+                rule['outboundTag'] = new_tag
+    legacy['global_rules'] = retained
 
 
 def add_dn42_member(state, name):
@@ -505,7 +678,7 @@ def apply_xray(reason):
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=300,
+        timeout=660,
     )
     if result.returncode != 0:
         output = (result.stdout or '').replace('\n', ' | ')[-1600:]
@@ -514,29 +687,42 @@ def apply_xray(reason):
 
 def mutate_and_apply(reason, mutator, database_mutator=None):
     paths = [OUTBOUNDS, STATE, IX_LEGACY, IX_ROUTES, VISIBILITY_FILE]
-    snapshot = snapshot_files(paths)
-    database_snapshot = snapshot_database() if database_mutator is not None else None
-    outbounds, state, legacy, routes = load_canonical()
+    snapshot = {}
+    written = {}
+    database_rollback = None
     canonical_written = False
     try:
-        result = mutator(outbounds, state, legacy, routes)
-        if database_mutator is not None:
-            database_mutator(result)
-        write_canonical(outbounds, state, legacy, routes)
-        canonical_written = True
+        with config_file_lock(STATE):
+            snapshot = snapshot_files(paths)
+            outbounds, state, legacy, routes = load_canonical()
+            token = FILE_WRITE_JOURNAL.set(written)
+            try:
+                result = mutator(outbounds, state, legacy, routes)
+                if database_mutator is not None:
+                    database_rollback = database_mutator(result)
+                write_canonical(outbounds, state, legacy, routes)
+                canonical_written = True
+            finally:
+                FILE_WRITE_JOURNAL.reset(token)
+        report_progress('applying')
         apply_xray(reason)
     except Exception:
-        restore_files(snapshot)
-        if database_snapshot is not None:
-            restore_database(database_snapshot)
-        if canonical_written or database_snapshot is not None:
+        report_progress('recovering')
+        try:
+            restore_files(snapshot, written)
+            if database_rollback is not None:
+                database_rollback()
+        except Exception as recovery_error:
+            report_progress('recovery_failed')
+            raise RuntimeError(f'修改失败且恢复配置失败：{recovery_error}') from recovery_error
+        if canonical_written or database_rollback is not None:
             try:
                 apply_xray('IX Admin 失败自动恢复')
             except Exception as recovery_error:
+                report_progress('recovery_failed')
                 raise RuntimeError(f'修改失败且自动恢复 Xray 失败：{recovery_error}')
+        report_progress('rolled_back')
         raise
-    finally:
-        cleanup_database_snapshot(database_snapshot)
     return result
 
 
@@ -544,7 +730,7 @@ def route_entry(name, outbound, legacy):
     return {
         'route_code': name,
         'display_name': name,
-        'outbound_tag': str(outbound.get('tag') or ('via-' + safe_tag(name))),
+        'outbound_tag': str(outbound.get('tag') or managed_outbound_tag(name)),
         'address': front_host(),
         'port': int(legacy.get('shared_port') or DEFAULT_SHARED_PORT),
         'protocol': 'vmess',
@@ -563,8 +749,8 @@ def tcp_latency(address, port):
 
 def resolve_ip(address):
     try:
-        return address if socket.inet_aton(address) else address
-    except OSError:
+        return str(ipaddress.ip_address(address))
+    except ValueError:
         try:
             return socket.gethostbyname(address)
         except Exception:
@@ -590,8 +776,46 @@ def xray_stream(item):
     return stream
 
 
-def panel_data():
-    outbounds, _state, legacy, routes = load_canonical()
+def report_progress(phase):
+    callback = PROGRESS.get()
+    if callback is not None:
+        callback(phase)
+
+
+def node_fingerprint(outbound, exit_probe=False):
+    if exit_probe:
+        return exit_probe_fingerprint(outbound)
+    value = [outbound.get('name'), outbound.get('address'), outbound.get('remote_port')]
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def config_snapshot(include_runtime=False):
+    # This lock is shared with PHP saves and rollback, and held only for reads.
+    with config_file_lock(STATE):
+        snapshot = (load_canonical(), read_visibility(), front_host())
+        return (*snapshot, probe_runtime_state(STATE)) if include_runtime else snapshot
+
+
+def refresh_probes():
+    (outbounds, _state, _legacy, _routes), _visibility, _host = config_snapshot()
+    targets = [item for item in outbounds if isinstance(item, dict) and item.get('name')]
+
+    def measure(outbound):
+        address = str(outbound.get('address') or '')
+        # Resolve once per node in the pool; TCP connects to that resolved IP.
+        landing_ip = resolve_ip(address)
+        latency = tcp_latency(landing_ip, int(outbound.get('remote_port') or 0)) if landing_ip else '解析失败'
+        return str(outbound['name']), dict(fingerprint=node_fingerprint(outbound),
+                                         landing_ip=landing_ip, latency=latency, checked_at=int(time.time()))
+
+    with ThreadPoolExecutor(max_workers=min(10, max(1, len(targets)))) as executor:
+        nodes = dict(executor.map(measure, targets))
+    write_json(PROBE_CACHE, {'nodes': nodes}, file_profile(PROBE_CACHE, 0o600, 'root', 'root'))
+    return {'success': True, 'message': 'TCP 与地址解析快照已更新'}
+
+
+def panel_data(include_probes=True):
+    (outbounds, _state, legacy, routes), visibility, entry_host, runtime = config_snapshot(include_runtime=True)
     shared = shared_inbound(legacy)
     clients = [copy.deepcopy(item) for item in (shared.get('settings') or {}).get('clients') or [] if isinstance(item, dict)]
     clients = [item for item in clients if not str(item.get('email') or '').lower().endswith(MANAGED_EMAIL_SUFFIX)]
@@ -601,8 +825,13 @@ def panel_data():
         for item in legacy.get('legacy_routes') or []
         if isinstance(item, dict) and item.get('route_code') and item.get('email')
     }
-    visibility = read_visibility()
-    exit_ips = read_json(NODE_IP_CACHE, {})
+    cache = read_json(PROBE_CACHE, {}) if include_probes else {}
+    probes = cache.get('nodes', {}) if isinstance(cache, dict) else {}
+    probes = probes if isinstance(probes, dict) else {}
+    exit_cache = read_json(NODE_IP_CACHE, {}) if include_probes else {}
+    exit_cache_valid = (isinstance(exit_cache, dict) and exit_cache.get('version') == 3 and
+                        runtime.get('ready') is True and exit_cache.get('generation') == runtime['generation'])
+    exit_ips = exit_cache.get('nodes', {}) if exit_cache_valid else {}
     exit_ips = exit_ips if isinstance(exit_ips, dict) else {}
     warnings = []
     route_map = {}
@@ -625,25 +854,25 @@ def panel_data():
             continue
         managed_outbounds.append((name, outbound))
 
-    def measure_latency(item):
-        name, outbound = item
-        return name, tcp_latency(str(outbound.get('address') or ''), int(outbound.get('remote_port') or 0))
-
-    latencies = {}
-    if managed_outbounds:
-        with ThreadPoolExecutor(max_workers=min(10, len(managed_outbounds))) as executor:
-            latencies = dict(executor.map(measure_latency, managed_outbounds))
-
     nodes = []
     for name, outbound in managed_outbounds:
         address = str(outbound.get('address') or '')
         remote_port = int(outbound.get('remote_port') or 0)
-        landing_ip = resolve_ip(address)
-        exit_ip = str(exit_ips.get(name) or exit_ips.get(outbound.get('tag')) or '待探测 (点击右上角)')
+        probe = probes.get(name, {})
+        if not isinstance(probe, dict) or probe.get('fingerprint') != node_fingerprint(outbound):
+            probe = {}
+        exit_probe = exit_ips.get(name, {})
+        fingerprint = node_fingerprint(outbound, True)
+        if (not isinstance(exit_probe, dict) or exit_probe.get('fingerprint') != fingerprint or
+                runtime['nodes'].get(name) != fingerprint or
+                not 0 <= time.time() - int(exit_probe.get('checked_at') or 0) < EXIT_PROBE_TTL):
+            exit_probe = {}
+        landing_ip = str(probe.get('landing_ip') or '')
+        exit_ip = str(exit_probe.get('ip') or '待探测 (点击右上角)')
         if landing_ip and re.fullmatch(r'\d{1,3}(?:\.\d{1,3}){3}', exit_ip):
             probe_result = '一致' if landing_ip == exit_ip else '不一致'
         elif not landing_ip:
-            probe_result = '解析失败'
+            probe_result = '解析失败' if probe.get('checked_at') else '待探测'
         else:
             probe_result = '待探测'
         is_ix_route = name in route_map
@@ -656,7 +885,10 @@ def panel_data():
             'config_ip': address,
             'landing_ip': landing_ip,
             'config_port': remote_port,
-            'latency': latencies.get(name, '超时'),
+            'latency': probe.get('latency', '待探测'),
+            'checked_at': int(probe.get('checked_at') or 0),
+            'stale': time.time() - int(probe.get('checked_at') or 0) >= PROBE_TTL,
+            'exit_checked_at': int(exit_probe.get('checked_at') or 0),
             'exit_ip': exit_ip,
             'probe_result': probe_result,
             'uuid': str(outbound.get('id') or ''),
@@ -677,6 +909,13 @@ def panel_data():
             'frontend_uuid': clients_by_email.get(frontend_email, ''),
             'show_on_front': is_ix_route and visibility.get(name, True) is not False,
         })
+    refresh_job = None
+    if include_probes and any(node['stale'] for node in nodes):
+        signature = [node_fingerprint(outbound) for _name, outbound in managed_outbounds]
+        try:
+            refresh_job = JobQueue(JOBS_DIR, 'probe').submit('refresh_probes', {'catalog': signature}, reuse_seconds=10)
+        except Exception as exc:
+            warnings.append(f'后台探测启动失败：{exc}')
     ix_route_count = sum(1 for node in nodes if node['is_ix_route'])
     return {
         'success': True,
@@ -687,14 +926,16 @@ def panel_data():
         'ix_route_count': ix_route_count,
         'ixr_only_count': len(nodes) - ix_route_count,
         'inbound_port': int(legacy.get('shared_port') or DEFAULT_SHARED_PORT),
-        'front_entry_host': front_host(),
+        'front_entry_host': entry_host,
+        'refreshing': bool(refresh_job and refresh_job['status'] in {'queued', 'running'}),
+        'probe_task_id': refresh_job['id'] if refresh_job else None,
         'warnings': warnings,
         'backend': 'xray',
     }
 
 
 def edit_node(input_data):
-    old_name = validate_name(input_data.get('old_tag'))
+    old_name = validate_existing_name(input_data.get('old_tag'))
 
     def mutation(outbounds, state, legacy, routes):
         outbound = outbound_by_name(outbounds, old_name)
@@ -702,11 +943,17 @@ def edit_node(input_data):
             raise RuntimeError('未找到对应的出口节点')
         route = route_by_code(routes, old_name)
         was_ix_route = route is not None
-        new_name = validate_name(input_value(input_data, old_name, 'name', 'new_tag'))
+        candidate = str(input_value(input_data, old_name, 'name', 'new_tag') or '').strip()
+        new_name = old_name if candidate == old_name else validate_name(candidate)
+        if new_name != old_name:
+            validate_node_pool_name(new_name, state)
         address = validate_address(input_value(input_data, outbound.get('address'), 'address', 'new_address'))
         remote_port = validate_port(input_value(input_data, outbound.get('remote_port'), 'remote_port', 'new_port'), '远端端口')
         user_id = validate_uuid(input_value(input_data, outbound.get('id'), 'id', 'new_uuid'), '落地节点 UUID')
-        probe_port = validate_port(input_value(input_data, outbound.get('probe_port') or outbound.get('port'), 'probe_port'), '本地探测端口')
+        probe_port = select_probe_port(
+            input_value(input_data, outbound.get('probe_port') or outbound.get('port'), 'probe_port'),
+            outbounds, state, legacy, exclude_outbound=outbound,
+        )
         enable_ix = input_bool(input_data, 'enable_ix', was_ix_route)
         visibility = read_visibility()
         show_on_front = input_bool(input_data, 'show_on_front', visibility.get(old_name, True))
@@ -714,7 +961,7 @@ def edit_node(input_data):
             raise RuntimeError('新标签名称已存在')
         if new_name != old_name and route_by_code(routes, new_name) is not None:
             raise RuntimeError('新标签已被 IX 线路目录使用')
-        old_tag = str(outbound.get('tag') or ('via-' + safe_tag(old_name)))
+        old_tag = str(outbound.get('tag') or managed_outbound_tag(old_name))
         assignment_count = route_assignments(old_name, old_tag)
         if new_name != old_name and assignment_count > 0:
             raise RuntimeError('该线路仍分配给 IXR 用户，请先在用户管理中解除分配后再改名')
@@ -737,7 +984,10 @@ def edit_node(input_data):
             'fp': input_value(input_data, outbound.get('fp') or '', 'fp'),
             'insecure': input_value(input_data, outbound.get('insecure') or '0', 'insecure'),
             'probe_port': probe_port,
-        })
+        }, existing_name=old_name)
+        if new_name != old_name:
+            # Resolve against the old catalog before changing the node name.
+            update_legacy_rule_outbounds(legacy, outbounds, old_name, normalized['tag'])
         outbound.clear()
         outbound.update(normalized)
         if was_ix_route and enable_ix:
@@ -772,13 +1022,7 @@ def edit_node(input_data):
 
 def create_node(input_data):
     def mutation(outbounds, state, legacy, routes):
-        probe_value = input_value(input_data, 0, 'probe_port')
-        try:
-            probe_port = int(probe_value or 0)
-        except Exception:
-            probe_port = 0
-        if probe_port <= 0:
-            probe_port = next_probe_port(outbounds, state, legacy)
+        probe_port = select_probe_port(input_value(input_data, 0, 'probe_port'), outbounds, state, legacy)
         outbound = normalize_managed_outbound({
             'name': input_value(input_data, '', 'name', 'new_tag'),
             'address': input_value(input_data, '', 'address', 'new_address'),
@@ -798,6 +1042,7 @@ def create_node(input_data):
             'probe_port': probe_port,
         })
         name = outbound['name']
+        validate_node_pool_name(name, state)
         if outbound_by_name(outbounds, name) is not None or route_by_code(routes, name) is not None:
             raise RuntimeError('节点标签已经存在')
         enable_ix = input_bool(input_data, 'enable_ix', True)
@@ -831,6 +1076,9 @@ def update_binding(input_data):
             if not (isinstance(item, dict) and str(item.get('route_code') or '') == route_code)
         ]
         if email:
+            for item in retained:
+                if isinstance(item, dict) and str(item.get('email') or '') == email:
+                    raise RuntimeError(f'该前端用户已绑定线路 {item.get("route_code")}，请先在原线路解绑')
             retained.append({'email': email, 'route_code': route_code})
         legacy['legacy_routes'] = retained
         return {'success': True, 'message': '路由调度已更新并同步到 Xray'}
@@ -897,6 +1145,7 @@ def add_node(input_data):
     def mutation(outbounds, state, legacy, routes):
         outbound = parse_vmess_uri(input_data.get('uri'), next_probe_port(outbounds, state, legacy))
         name = outbound['name']
+        validate_node_pool_name(name, state)
         if outbound_by_name(outbounds, name) is not None or route_by_code(routes, name) is not None:
             raise RuntimeError('节点标签已经存在')
         enable_ix = input_bool(input_data, 'enable_ix', True)
@@ -925,7 +1174,7 @@ def delete_node(input_data):
         outbound_tag = str(
             (outbound or {}).get('tag')
             or (route or {}).get('outbound_tag')
-            or ('via-' + safe_tag(route_code))
+            or managed_outbound_tag(route_code)
         )
         legacy_matches = [
             item for item in legacy.get('legacy_routes') or []
@@ -954,20 +1203,22 @@ def delete_node(input_data):
             client for client in (shared.get('settings') or {}).get('clients') or []
             if not (isinstance(client, dict) and str(client.get('email') or '') in removed_emails - still_used)
         ]
+        # Resolve explicit tags against the original catalog so a removed tag
+        # cannot fall back to a different node with the same name.
+        update_legacy_rule_outbounds(legacy, outbounds, route_code)
         outbounds[:] = [item for item in outbounds if not (isinstance(item, dict) and str(item.get('name') or '') == route_code)]
         routes['routes'] = [item for item in routes.get('routes') or [] if not (isinstance(item, dict) and str(item.get('route_code') or '') == route_code)]
         update_state_references(state, route_code, None)
-        if outbound_tag != route_code:
-            update_state_references(state, outbound_tag, None)
         visibility = read_visibility()
         visibility.pop(route_code, None)
         write_visibility(visibility)
         return {'success': True, 'message': '出口已删除并同步到 Xray'}
 
     def database_mutation(result):
-        count = deactivate_route_assignments(route_code, target['outbound_tag'])
+        count, rollback = deactivate_route_assignments(route_code, target['outbound_tag'])
         label = 'IX 线路' if target['is_ix_route'] else 'IXR 出口'
         result['message'] = f'{label}已删除，已自动解除 {count} 个用户授权并同步到 Xray'
+        return rollback
 
     return mutate_and_apply(f'删除统一出口 {route_code}', mutation, database_mutation)
 
@@ -1001,7 +1252,7 @@ def edit_inbound_port(input_data):
 
 def edit_front_host(input_data):
     host = normalize_front_host(input_data.get('front_entry_host'))
-    with open_lock():
+    with open_lock(), config_file_lock(STATE):
         snapshot = snapshot_files([IX_ROUTES, FRONT_HOST_FILE])
         try:
             routes = read_required_json(IX_ROUTES, 'IX 线路目录')
@@ -1013,45 +1264,53 @@ def edit_front_host(input_data):
             write_json(IX_ROUTES, routes, file_profile(IX_ROUTES, 0o640, 'root', 'www-data'))
             write_text(FRONT_HOST_FILE, host, file_profile(FRONT_HOST_FILE, 0o600, 'www-data', 'www-data'))
         except Exception:
-            restore_files(snapshot)
+            restore_files_locked(snapshot)
             raise
     return {'success': True, 'message': '连接地址已更新', 'front_entry_host': host}
 
 
 def test_node_ips():
-    outbounds, _state, _legacy, routes = load_canonical()
+    (outbounds, _state, _legacy, _routes), _visibility, _host, runtime = config_snapshot(include_runtime=True)
+    fingerprints = {str(item['name']): node_fingerprint(item, True)
+                    for item in outbounds if isinstance(item, dict) and item.get('name')}
+    if runtime.get('ready') is not True or runtime['nodes'] != fingerprints:
+        raise RuntimeError('出口配置尚未确认应用，请先应用 Xray 配置后重新测试')
     targets = []
     for outbound in outbounds:
         if not isinstance(outbound, dict):
             continue
         name = str(outbound.get('name') or '')
         if name:
-            targets.append((name, int(outbound.get('probe_port') or outbound.get('port') or 0)))
+            targets.append((name, int(outbound.get('probe_port') or outbound.get('port') or 0), outbound))
 
     def run_one(item):
-        name, probe_port = item
+        name, probe_port, outbound = item
+        record = {'fingerprint': node_fingerprint(outbound, True), 'checked_at': int(time.time())}
         if probe_port <= 0:
-            return name, '端口未分配'
-        result = subprocess.run(
-            [
-                'curl', '--silent', '--show-error', '--max-time', '8',
-                '--proxy', f'socks5h://127.0.0.1:{probe_port}', 'http://api.ipify.org',
-            ],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-        value = (result.stdout or '').strip()
+            return name, {**record, 'ip': '端口未分配'}
         try:
-            socket.inet_aton(value)
-            return name, value
-        except OSError:
-            return name, '获取超时或不通'
+            result = subprocess.run(
+                ['curl', '--silent', '--show-error', '--max-time', '8',
+                 '--proxy', f'socks5h://127.0.0.1:{probe_port}', 'http://api.ipify.org'],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            value = str(ipaddress.ip_address((result.stdout or '').strip()))
+            return name, {**record, 'ip': value}
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return name, {**record, 'ip': '获取超时或不通'}
 
     with ThreadPoolExecutor(max_workers=min(10, max(1, len(targets)))) as executor:
         results = dict(executor.map(run_one, targets))
-    write_json(NODE_IP_CACHE, results, file_profile(NODE_IP_CACHE, 0o600, 'www-data', 'www-data'))
+    with config_file_lock(STATE):
+        current = read_required_json(OUTBOUNDS, 'IXR 出口目录')
+        current_fingerprints = {str(item['name']): node_fingerprint(item, True)
+                                for item in current if isinstance(item, dict) and item.get('name')}
+        latest = probe_runtime_state(STATE)
+        if (latest.get('ready') is not True or latest['generation'] != runtime['generation'] or
+                current_fingerprints != fingerprints):
+            raise RuntimeError('探测期间配置已变化或正在应用，结果已丢弃，请在应用完成后重新测试')
+        write_json(NODE_IP_CACHE, {'version': 3, 'generation': runtime['generation'], 'nodes': results},
+                   file_profile(NODE_IP_CACHE, 0o600, 'www-data', 'www-data'))
     return {'success': True, 'message': 'Xray 真实出口 IP 探测完毕'}
 
 
@@ -1070,8 +1329,11 @@ class open_lock:
 
 def dispatch(action, input_data):
     if action == 'get_data':
-        with open_lock():
-            return panel_data()
+        return panel_data()
+    if action == 'get_subscription_data':
+        return panel_data(include_probes=False)
+    if action == 'refresh_probes':
+        return refresh_probes()
     if action == 'edit_node':
         with open_lock():
             return edit_node(input_data)
@@ -1100,20 +1362,47 @@ def dispatch(action, input_data):
             apply_xray('IX Admin 手动应用 Xray 配置')
         return {'success': True, 'message': 'Xray 配置已重新生成并应用'}
     if action == 'test_node_ips':
-        with open_lock():
-            return test_node_ips()
+        return test_node_ips()
     if action == 'change_password':
         raise RuntimeError('IX Admin 使用 IXR 统一登录，请从部署配置修改密码')
     raise RuntimeError('不支持的 IX Admin 操作')
 
 
+QUEUED_ACTIONS = {
+    'edit_node', 'create_node', 'update_binding', 'add_node_from_uri',
+    'edit_client_uuid', 'delete_node', 'edit_inbound_port', 'edit_front_entry_host', 'restart_service',
+    'test_node_ips',
+}
+
+
+def handle_request(action, input_data):
+    if action == 'submit_task':
+        operation = str(input_data.get('operation') or '')
+        if operation not in QUEUED_ACTIONS:
+            raise RuntimeError('不支持的后台操作')
+        payload = input_data.get('payload')
+        if not isinstance(payload, dict):
+            raise RuntimeError('任务参数格式错误')
+        lane = 'probe' if operation == 'test_node_ips' else 'config'
+        task = JobQueue(JOBS_DIR, lane).submit(operation, payload)
+        return {'success': True, 'accepted': True, 'task_id': task['id'], 'task': task,
+                'message': '已受理，正在后台处理'}
+    if action == 'task_status':
+        job_id = str(input_data.get('task_id') or '')
+        lane = 'probe' if job_id.startswith('probe-') else 'config'
+        return {'success': True, 'task': JobQueue(JOBS_DIR, lane).status(job_id)}
+    return dispatch(action, input_data)
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--job-worker':
+        return JobQueue(JOBS_DIR, sys.argv[2]).work(int(sys.argv[3]), dispatch, PROGRESS)
     request = json.loads(sys.stdin.read() or '{}')
     if not isinstance(request, dict):
         raise RuntimeError('请求格式错误')
     action = str(request.get('action') or '').strip()
     input_data = request.get('input') if isinstance(request.get('input'), dict) else {}
-    result = dispatch(action, input_data)
+    result = handle_request(action, input_data)
     print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
     return 0
 

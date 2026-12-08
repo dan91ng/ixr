@@ -954,13 +954,16 @@ function ixr_update_own_profile(PDO $database, int $userId, array $input): array
     ];
 }
 
-function ixr_user_ports(PDO $database, int $userId): array
+function ixr_user_ports(PDO $database, int $userId, ?array $assignments = null, ?array $catalog = null): array
 {
-    $catalog = ixr_state_catalog();
-    $statement = $database->prepare('SELECT * FROM user_ports WHERE user_id = ? AND active = 1 ORDER BY port');
-    $statement->execute([$userId]);
+    $catalog ??= ixr_state_catalog();
+    if ($assignments === null) {
+        $statement = $database->prepare('SELECT * FROM user_ports WHERE user_id = ? AND active = 1 ORDER BY port');
+        $statement->execute([$userId]);
+        $assignments = $statement->fetchAll();
+    }
     $ports = [];
-    foreach ($statement->fetchAll() as $assignment) {
+    foreach ($assignments as $assignment) {
         $port = (int)$assignment['port'];
         $catalogLabel = (string)($catalog[$port]['label'] ?? $assignment['label'] ?? ('IXR-' . $port));
         $portConfig = $catalog[$port] ?? ['port' => $port, 'missing' => true];
@@ -973,13 +976,16 @@ function ixr_user_ports(PDO $database, int $userId): array
     return $ports;
 }
 
-function ixr_user_routes(PDO $database, int $userId): array
+function ixr_user_routes(PDO $database, int $userId, ?array $assignments = null, ?array $catalog = null): array
 {
-    $catalog = ixr_ix_route_catalog();
-    $statement = $database->prepare('SELECT * FROM user_routes WHERE user_id = ? AND active = 1 ORDER BY id');
-    $statement->execute([$userId]);
+    $catalog ??= ixr_ix_route_catalog();
+    if ($assignments === null) {
+        $statement = $database->prepare('SELECT * FROM user_routes WHERE user_id = ? AND active = 1 ORDER BY id');
+        $statement->execute([$userId]);
+        $assignments = $statement->fetchAll();
+    }
     $routes = [];
-    foreach ($statement->fetchAll() as $assignment) {
+    foreach ($assignments as $assignment) {
         $routeCode = (string)$assignment['route_code'];
         $route = $catalog[$routeCode] ?? [
             'route_code' => $routeCode,
@@ -1026,18 +1032,69 @@ function ixr_user_nodes(PDO $database, int $userId): array
     return $nodes;
 }
 
-function ixr_list_users(PDO $database): array
+function ixr_list_users(PDO $database, ?int $limit = null, int $offset = 0, string $search = '', ?array $catalog = null, ?array $routeCatalog = null): array
 {
-    $users = $database->query('SELECT * FROM users ORDER BY username COLLATE NOCASE')->fetchAll();
+    $parameters = [];
+    $where = ixr_user_search_filter($search, $parameters);
+    $sql = 'SELECT * FROM users' . $where . ' ORDER BY username COLLATE NOCASE, id';
+    if ($limit !== null) $sql .= ' LIMIT ' . max(1, min(500, $limit)) . ' OFFSET ' . max(0, $offset);
+    $statement = $database->prepare($sql);
+    $statement->execute($parameters);
+    $users = $statement->fetchAll();
+    if (!$users) return [];
+    $catalog ??= ixr_state_catalog();
+    $routeCatalog ??= ixr_ix_route_catalog();
+    $totals = $ports = $routes = [];
+    // Keep each statement below SQLite's traditional 999-variable limit.
+    foreach (array_chunk(array_column($users, 'id'), 400) as $ids) {
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $statement = $database->prepare('SELECT user_id, SUM(traffic_used_bytes) AS total FROM (' .
+            'SELECT user_id, traffic_used_bytes FROM user_ports WHERE user_id IN (' . $marks . ') UNION ALL ' .
+            'SELECT user_id, traffic_used_bytes FROM user_routes WHERE user_id IN (' . $marks . ')' .
+            ') GROUP BY user_id');
+        $statement->execute(array_merge($ids, $ids));
+        foreach ($statement->fetchAll() as $row) $totals[(int)$row['user_id']] = (int)$row['total'];
+        foreach (['user_ports' => 'port', 'user_routes' => 'id'] as $table => $order) {
+            $statement = $database->prepare('SELECT * FROM ' . $table . ' WHERE active = 1 AND user_id IN (' . $marks . ') ORDER BY ' . $order);
+            $statement->execute($ids);
+            foreach ($statement->fetchAll() as $row) {
+                if ($table === 'user_ports') $ports[(int)$row['user_id']][] = $row;
+                else $routes[(int)$row['user_id']][] = $row;
+            }
+        }
+    }
     foreach ($users as &$user) {
         $userId = (int)$user['id'];
-        $user['traffic_used_bytes'] = ixr_user_total_used($database, $userId);
+        $user['traffic_used_bytes'] = $totals[$userId] ?? 0;
         $user['status'] = ixr_effective_status($user, (int)$user['traffic_used_bytes']);
-        $user['ports'] = ixr_user_ports($database, $userId);
-        $user['routes'] = ixr_user_routes($database, $userId);
+        $user['ports'] = ixr_user_ports($database, $userId, $ports[$userId] ?? [], $catalog);
+        $user['routes'] = ixr_user_routes($database, $userId, $routes[$userId] ?? [], $routeCatalog);
     }
     unset($user);
     return $users;
+}
+
+function ixr_user_search_filter(string $search, array &$parameters): string
+{
+    $search = trim($search);
+    if ($search === '') return '';
+    $pattern = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search) . '%';
+    $parameters = [$pattern, $pattern];
+    return " WHERE username LIKE ? ESCAPE '!' OR display_name LIKE ? ESCAPE '!'";
+}
+
+function ixr_user_statistics(PDO $database): array
+{
+    // Aggregate the two one-to-many tables separately: joining raw assignments
+    // would multiply traffic. Historical inactive assignments still count.
+    $statement = $database->prepare('SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN u.enabled = 1 ' .
+        "AND (u.expires_at IS NULL OR datetime(u.expires_at) IS NULL OR datetime(u.expires_at) > datetime(?)) " .
+        'AND (u.traffic_limit_bytes IS NULL OR COALESCE(p.used, 0) + COALESCE(r.used, 0) < u.traffic_limit_bytes) ' .
+        'THEN 1 ELSE 0 END), 0) AS active FROM users u ' .
+        'LEFT JOIN (SELECT user_id, SUM(traffic_used_bytes) AS used FROM user_ports GROUP BY user_id) p ON p.user_id = u.id ' .
+        'LEFT JOIN (SELECT user_id, SUM(traffic_used_bytes) AS used FROM user_routes GROUP BY user_id) r ON r.user_id = u.id');
+    $statement->execute([ixr_now()]);
+    return $statement->fetch();
 }
 
 function ixr_active_port_owners(PDO $database): array
@@ -1050,6 +1107,15 @@ function ixr_active_port_owners(PDO $database): array
         $owners[(int)$row['port']][] = $row;
     }
     return $owners;
+}
+
+function ixr_active_port_owner_counts(PDO $database): array
+{
+    $counts = [];
+    foreach ($database->query('SELECT port, COUNT(*) AS owners FROM user_ports WHERE active = 1 GROUP BY port')->fetchAll() as $row) {
+        $counts[(int)$row['port']] = (int)$row['owners'];
+    }
+    return $counts;
 }
 
 function ixr_active_port_assignment_count(PDO $database): int

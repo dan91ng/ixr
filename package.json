@@ -1,0 +1,11 @@
+{
+  "name": "ixr-admin-assets",
+  "private": true,
+  "scripts": {
+    "build:assets": "node scripts/build-admin-assets.cjs"
+  },
+  "devDependencies": {
+    "@fortawesome/fontawesome-free": "6.4.0",
+    "tailwindcss": "3.4.17"
+  }
+}

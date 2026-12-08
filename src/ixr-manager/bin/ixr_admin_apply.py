@@ -63,14 +63,19 @@ def write_status(status, reason, mode, started_at, error=''):
         'error': str(error)[:1600],
     }
     STATUS.parent.mkdir(parents=True, exist_ok=True)
-    temporary = STATUS.with_suffix('.json.tmp')
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    os.replace(temporary, STATUS)
-    os.chmod(STATUS, 0o664)
+    descriptor, name = tempfile.mkstemp(prefix=STATUS.name + '.', suffix='.tmp', dir=STATUS.parent)
+    temporary = Path(name)
     try:
-        shutil.chown(STATUS, 'www-data', 'www-data')
-    except Exception:
-        pass
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+        os.chmod(temporary, 0o664)
+        try:
+            shutil.chown(temporary, 'www-data', 'www-data')
+        except Exception:
+            pass
+        os.replace(temporary, STATUS)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def run(command, timeout=60, check=True):
@@ -350,18 +355,18 @@ def apply_runtime_transition(source, target):
         )
 
 
-def build_desired_config():
-    state = ixr_apply.normalize_state(ixr_apply.read_json(ixr_apply.STATE, None) or ixr_apply.default_state())
-    if not state.get('ports'):
-        state = ixr_apply.normalize_state(ixr_apply.default_state())
-    outbounds = ixr_apply.discover_outbounds()
-    if not outbounds:
-        raise RuntimeError('未配置 IXR 自管出口')
+def build_desired_config(outbound_snapshot=None):
+    with ixr_apply.config_file_lock():
+        state = ixr_apply.load_state()
+        outbounds = ixr_apply.discover_outbounds()
+        legacy = ixr_apply.read_json(ixr_apply.IX_LEGACY, {}) or {}
+    if outbound_snapshot is not None:
+        outbound_snapshot.extend(outbounds)
     return ixr_apply.build_config(
         state,
         outbounds,
         ixr_apply.active_ixr_port_assignments(),
-        ixr_apply.read_json(ixr_apply.IX_LEGACY, {}) or {},
+        legacy,
         ixr_apply.active_ix_assignments(),
         {},
     )
@@ -411,12 +416,15 @@ def restart_from_disk():
 def smart_apply(reason):
     started_at = int(time.time())
     with file_lock(APPLY_LOCK), file_lock(RUNTIME_LOCK):
+        probe_generation = ixr_apply.begin_probe_runtime_update()
         current = ixr_apply.read_json(XRAY_CONFIG, None)
-        desired = build_desired_config()
+        outbounds = []
+        desired = build_desired_config(outbounds)
         validate_config(desired)
         if not isinstance(current, dict) or not service_active():
             raise DynamicUnsupported('Xray 当前配置或服务状态不支持动态应用')
         if current == desired:
+            ixr_apply.confirm_probe_runtime(probe_generation, outbounds)
             write_status('ok', reason, 'no_change', started_at)
             print('OK: Xray 配置无需变更')
             return 0
@@ -439,6 +447,7 @@ def smart_apply(reason):
             write_status('failed', reason, 'dynamic', started_at, str(error))
             raise
 
+        ixr_apply.confirm_probe_runtime(probe_generation, outbounds)
         write_status('ok', reason, 'dynamic', started_at)
         print('OK: Xray Handler/Routing 动态应用完成，服务未重启')
         return 0
@@ -447,8 +456,9 @@ def smart_apply(reason):
 def full_apply(reason, fallback_reason):
     started_at = int(time.time())
     print(f'FALLBACK: {fallback_reason}', file=sys.stderr)
-    with file_lock(APPLY_LOCK), file_lock(RUNTIME_LOCK):
-        result = run([FULL_APPLY], timeout=300, check=False)
+    # The full-apply entry point now owns these same locks. Keeping them here
+    # while waiting for that child would deadlock on the inherited workflow.
+    result = run([FULL_APPLY], timeout=300, check=False)
     if result.stdout:
         print(result.stdout, end='')
     write_status(

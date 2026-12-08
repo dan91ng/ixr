@@ -23,6 +23,36 @@ if (!$adminSessionValid) {
     exit;
 }
 
+$csrf = ixr_csrf_token();
+$flash = $_SESSION['ixr_user_admin_flash'] ?? null;
+unset($_SESSION['ixr_user_admin_flash']);
+session_write_close();
+
+function ua_render_user(PDO $database, int $userId, bool $detail = false): string
+{
+    global $csrf;
+    $user = ixr_user_by_id($database, $userId);
+    if (!$user) throw new RuntimeException('用户不存在');
+    $catalog = ixr_state_catalog();
+    $routeCatalog = ixr_ix_route_catalog();
+    $user['ports'] = ixr_user_ports($database, $userId, null, $catalog);
+    $user['routes'] = ixr_user_routes($database, $userId, null, $routeCatalog);
+    $detailId = 'user-detail-' . $userId;
+    $used = (int)$user['traffic_used_bytes'];
+    $limit = $user['traffic_limit_bytes'] === null ? null : (int)$user['traffic_limit_bytes'];
+    $remaining = $limit === null ? null : max(0, $limit - $used);
+    if ($detail) {
+        $selectedPorts = array_fill_keys(array_column($user['ports'], 'port'), true);
+        $selectedRoutes = array_fill_keys(array_column($user['routes'], 'route_code'), true);
+        $owners = ixr_active_port_owner_counts($database);
+    }
+    ob_start();
+    try {
+        include __DIR__ . ($detail ? '/lib/user_admin_detail.php' : '/lib/user_admin_summary.php');
+        return (string)ob_get_contents();
+    } finally { ob_end_clean(); }
+}
+
 function ua_h(mixed $value): string
 {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
@@ -30,13 +60,15 @@ function ua_h(mixed $value): string
 
 function ua_redirect(int $userId = 0): never
 {
-    header('Location: /users-admin.php' . ($userId > 0 ? '#user-' . $userId : ''));
+    header('Location: /users-admin.php' . ($userId > 0 ? '?focus=' . $userId . '#user-' . $userId : '?page=' . max(1, (int)($_GET['page'] ?? 1))));
     exit;
 }
 
 function ua_set_flash(string $message, string $kind = 'ok'): void
 {
+    if (session_status() !== PHP_SESSION_ACTIVE) session_start();
     $_SESSION['ixr_user_admin_flash'] = ['message' => $message, 'kind' => $kind];
+    session_write_close();
 }
 
 function ua_error_message(Throwable $error): string
@@ -63,9 +95,24 @@ try {
 }
 
 $actor = (string)(getenv('IXR_ADMIN_USER') ?: 'admin');
+if (isset($_GET['detail'])) {
+    header('Content-Type: text/html; charset=utf-8');
+    try {
+        if (!$database instanceof PDO) throw new RuntimeException($databaseError);
+        echo ua_render_user($database, (int)$_GET['detail'], true);
+    } catch (Throwable $error) {
+        http_response_code(400);
+        echo '<div class="empty">' . ua_h($error->getMessage()) . '</div>';
+    }
+    exit;
+}
+$ajax = (string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'fetch';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $database instanceof PDO) {
     $userId = max(0, (int)($_POST['user_id'] ?? 0));
+    $action = '';
+    $message = '';
+    $kind = 'ok';
     try {
         if (!ixr_verify_csrf((string)($_POST['csrf'] ?? ''))) {
             throw new RuntimeException('页面已过期，请刷新后重试');
@@ -74,45 +121,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $database instanceof PDO) {
         if ($action === 'create') {
             $userId = ixr_create_user($database, $_POST, $actor);
             ixr_schedule_apply('创建 IXR 用户 #' . $userId);
-            ua_set_flash('用户创建成功，IXR 与 IX 授权正在后台应用');
+            $message = '用户创建成功，IXR 与 IX 授权正在后台应用';
         } elseif ($action === 'update') {
             if ($userId <= 0) {
                 throw new InvalidArgumentException('用户编号无效');
             }
             ixr_update_user($database, $userId, $_POST, $actor);
             ixr_schedule_apply('更新 IXR 用户 #' . $userId);
-            ua_set_flash('用户资料已保存，IXR 与 IX 授权正在后台应用');
+            $message = '用户资料已保存，IXR 与 IX 授权正在后台应用';
         } elseif ($action === 'reset_usage') {
             if ($userId <= 0) {
                 throw new InvalidArgumentException('用户编号无效');
             }
             ixr_reset_user_usage($database, $userId, $actor);
             ixr_schedule_runtime_sync('重置 IXR 用户流量 #' . $userId);
-            ua_set_flash('用户累计流量已清零，额度状态正在无重启恢复');
+            $message = '用户累计流量已清零，额度状态正在无重启恢复';
         } elseif ($action === 'rotate_token') {
             if ($userId <= 0) {
                 throw new InvalidArgumentException('用户编号无效');
             }
             ixr_rotate_subscription_token($database, $userId, $actor);
-            ua_set_flash('订阅 Token 已重置，旧订阅链接立即失效');
+            $message = '订阅 Token 已重置，旧订阅链接立即失效';
         } elseif ($action === 'delete') {
             if ($userId <= 0) {
                 throw new InvalidArgumentException('用户编号无效');
             }
             ixr_delete_user($database, $userId, $actor);
-            ua_set_flash('用户已删除');
+            $message = '用户已删除';
             $userId = 0;
         } else {
             throw new InvalidArgumentException('未知操作');
         }
     } catch (Throwable $error) {
-        ua_set_flash(ua_error_message($error), 'error');
+        $message = ua_error_message($error);
+        $kind = 'error';
     }
+    if ($ajax) {
+        header('Content-Type: application/json; charset=utf-8');
+        $result = ['success' => $kind === 'ok', 'message' => $message, 'user_id' => $userId,
+                   'deleted' => $kind === 'ok' && $action === 'delete'];
+        if ($kind === 'ok' && $userId > 0) {
+            $result['row'] = ua_render_user($database, $userId);
+            $result['detail'] = ua_render_user($database, $userId, true);
+        }
+        if ($kind === 'ok') {
+            $result['statistics'] = ixr_user_statistics($database);
+            $result['statistics']['ports'] = ixr_active_port_assignment_count($database);
+            $result['statistics']['routes'] = ixr_active_route_assignment_count($database);
+        }
+        if ($kind !== 'ok') http_response_code(400);
+        echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+    ua_set_flash($message, $kind);
     ua_redirect($userId);
 }
-
-$flash = $_SESSION['ixr_user_admin_flash'] ?? null;
-unset($_SESSION['ixr_user_admin_flash']);
 
 $users = [];
 $catalog = [];
@@ -120,12 +183,35 @@ $routeCatalog = [];
 $owners = [];
 $assignedPorts = 0;
 $assignedRoutes = 0;
+$totalUsers = $activeUsers = $filteredUsers = 0;
+$perPage = 50;
+$page = max(1, (int)($_GET['page'] ?? 1));
+$search = trim(substr((string)($_GET['q'] ?? ''), 0, 100));
+$pages = 1;
 if ($database instanceof PDO) {
     try {
-        $users = ixr_list_users($database);
+        $statistics = ixr_user_statistics($database);
+        $totalUsers = (int)$statistics['total'];
+        $activeUsers = (int)$statistics['active'];
+        $parameters = [];
+        $filter = ixr_user_search_filter($search, $parameters);
+        if ($filter === '') $filteredUsers = $totalUsers;
+        else {
+            $statement = $database->prepare('SELECT COUNT(*) FROM users' . $filter);
+            $statement->execute($parameters);
+            $filteredUsers = (int)$statement->fetchColumn();
+        }
+        if ($search === '' && (int)($_GET['focus'] ?? 0) > 0) {
+            $statement = $database->prepare('SELECT COUNT(*) FROM users WHERE username COLLATE NOCASE < (SELECT username FROM users WHERE id = ?)');
+            $statement->execute([(int)$_GET['focus']]);
+            $page = 1 + intdiv((int)$statement->fetchColumn(), $perPage);
+        }
+        $pages = max(1, (int)ceil($filteredUsers / $perPage));
+        $page = min($page, $pages);
         $catalog = ixr_state_catalog();
         $routeCatalog = ixr_ix_route_catalog();
-        $owners = ixr_active_port_owners($database);
+        $users = ixr_list_users($database, $perPage, ($page - 1) * $perPage, $search, $catalog, $routeCatalog);
+        $owners = ixr_active_port_owner_counts($database);
         $assignedPorts = ixr_active_port_assignment_count($database);
         $assignedRoutes = ixr_active_route_assignment_count($database);
     } catch (Throwable $error) {
@@ -133,8 +219,7 @@ if ($database instanceof PDO) {
     }
 }
 
-$activeUsers = count(array_filter($users, static fn(array $user): bool => $user['status'] === 'active'));
-$csrf = ixr_csrf_token();
+
 ?>
 <!doctype html>
 <html lang="zh-CN">
@@ -167,7 +252,7 @@ $csrf = ixr_csrf_token();
         </section>
 
         <section class="summary">
-            <div class="metric"><span>用户总数</span><b><?=ua_h(count($users))?></b></div>
+            <div class="metric"><span>用户总数</span><b><?=ua_h($totalUsers)?></b></div>
             <div class="metric"><span>正常用户</span><b><?=ua_h($activeUsers)?></b></div>
             <div class="metric"><span>IXR 端口授权次数</span><b><?=ua_h($assignedPorts)?></b></div>
             <div class="metric"><span>IX 线路授权</span><b><?=ua_h($assignedRoutes)?></b></div>
@@ -195,7 +280,7 @@ $csrf = ixr_csrf_token();
                     </div>
                     <div class="ports-title top-space">分配 IXR 共享端口</div>
                     <div class="ports">
-                        <?php foreach ($catalog as $port => $portConfig): $portOwners = $owners[$port] ?? []; $ownerCount = count($portOwners); ?>
+                        <?php foreach ($catalog as $port => $portConfig): $ownerCount = $owners[$port] ?? 0; ?>
                             <label class="port shared <?=$ownerCount > 0 ? 'owned' : ''?>">
                                 <input type="checkbox" name="ports[]" value="<?=ua_h($port)?>">
                                 <span><b><?=ua_h($portConfig['label'])?></b><small>端口 <?=ua_h($port)?><?=$ownerCount > 0 ? ' · 已有 ' . ua_h($ownerCount) . ' 个用户授权，可继续共享' : ' · 可共享'?></small></span>
@@ -219,10 +304,11 @@ $csrf = ixr_csrf_token();
                 </form>
             </section>
 
-            <section class="section-head top-space"><h2>现有用户</h2><span class="hint">点击用户行查看和编辑详情</span></section>
+            <section class="section-head top-space"><h2>现有用户</h2><span class="hint">共 <?=ua_h($filteredUsers)?> 人 · 每页 50 人 · 展开后加载详情</span></section>
+            <form method="get" class="actions"><input name="q" value="<?=ua_h($search)?>" placeholder="搜索用户名或显示名称" aria-label="搜索用户"><button class="btn secondary" type="submit">搜索</button></form>
 
             <?php if (!$users): ?>
-                <section class="card empty">尚未创建用户。先在上方创建第一个 IXR 用户。</section>
+                <section class="card empty"><?=$search !== '' ? '没有匹配的用户。' : '尚未创建用户。先在上方创建第一个 IXR 用户。'?></section>
             <?php else: ?>
                 <section class="card users-table-card">
                     <div class="table-scroll">
@@ -232,77 +318,14 @@ $csrf = ixr_csrf_token();
                             <?php foreach ($users as $user):
                                 $userId = (int)$user['id'];
                                 $detailId = 'user-detail-' . $userId;
-                                $selectedPorts = array_fill_keys(array_map(static fn(array $port): int => (int)$port['port'], $user['ports']), true);
-                                $selectedRoutes = array_fill_keys(array_map(static fn(array $route): string => (string)$route['route_code'], $user['routes']), true);
                                 $used = (int)$user['traffic_used_bytes'];
                                 $limit = $user['traffic_limit_bytes'] === null ? null : (int)$user['traffic_limit_bytes'];
                                 $remaining = $limit === null ? null : max(0, $limit - $used);
                             ?>
-                                <tr class="user-summary-row" id="user-<?=ua_h($userId)?>" data-user-detail="<?=ua_h($detailId)?>" tabindex="0">
-                                    <td><div class="user-identity"><b><?=ua_h($user['display_name'])?></b><span>@<?=ua_h($user['username'])?></span></div></td>
-                                    <td><span class="status <?=ua_h($user['status'])?>"><?=ua_h(ixr_status_label((string)$user['status']))?></span></td>
-                                    <td class="quota-value"><?=ua_h(ixr_format_bytes($used))?></td>
-                                    <td class="quota-value"><?=ua_h(ixr_format_bytes($limit))?></td>
-                                    <td class="quota-value"><?=ua_h(ixr_format_bytes($remaining))?></td>
-                                    <td class="expiry-value"><?=ua_h($user['expires_at'] ?: '长期有效')?></td>
-                                    <td><div class="auth-counts"><span class="auth-count">IXR <?=ua_h(count($user['ports']))?></span><span class="auth-count">IX <?=ua_h(count($user['routes']))?></span></div></td>
-                                    <td><button class="btn secondary compact" type="button" data-user-toggle="<?=ua_h($detailId)?>" aria-expanded="false" onclick="toggleUserDetail('<?=ua_h($detailId)?>')">编辑</button></td>
-                                </tr>
+                                <?php include __DIR__ . '/lib/user_admin_summary.php'; ?>
                                 <tr class="user-detail-row" id="<?=ua_h($detailId)?>" hidden>
                                     <td class="user-detail-cell" colspan="8">
-                                        <div class="user-detail-panel">
-                                            <div class="detail-head"><div><h3>编辑 <?=ua_h($user['display_name'])?></h3><div class="detail-meta">创建于 <?=ua_h($user['created_at'])?>；最后登录 <?=ua_h($user['last_login_at'] ?: '从未登录')?></div></div><span class="status <?=ua_h($user['status'])?>"><?=ua_h(ixr_status_label((string)$user['status']))?></span></div>
-                                            <form method="post">
-                                                <input type="hidden" name="csrf" value="<?=ua_h($csrf)?>">
-                                                <input type="hidden" name="action" value="update">
-                                                <input type="hidden" name="user_id" value="<?=ua_h($userId)?>">
-                                                <div class="grid">
-                                                    <div class="field"><label>显示名称</label><input name="display_name" value="<?=ua_h($user['display_name'])?>" maxlength="100"></div>
-                                                    <div class="field"><label>新密码</label><input name="password" type="password" minlength="8" autocomplete="new-password" placeholder="留空则不修改"></div>
-                                                    <div class="field"><label>流量额度（GB）</label><input name="traffic_limit_gb" type="number" min="0.01" step="0.01" value="<?=ua_h(ixr_limit_to_gb($limit))?>" placeholder="留空表示不限额"></div>
-                                                    <div class="field"><label>到期时间</label><input name="expires_at" type="datetime-local" value="<?=ua_h(ixr_expiry_input($user['expires_at']))?>"></div>
-                                                    <div class="field"><label>账户状态</label><label class="check"><input name="enabled" type="checkbox" value="1" <?=((int)$user['enabled'] === 1) ? 'checked' : ''?>> 启用用户</label></div>
-                                                </div>
-                                                <div class="ports-title top-space">IXR 共享端口</div>
-                                                <div class="ports">
-                                                    <?php foreach ($catalog as $port => $portConfig):
-                                                        $portOwners = $owners[$port] ?? [];
-                                                        $isOwn = isset($selectedPorts[$port]);
-                                                        $otherOwnerCount = count(array_filter($portOwners, static fn(array $owner): bool => (int)$owner['user_id'] !== $userId));
-                                                    ?>
-                                                        <label class="port shared <?=$isOwn ? 'owned' : ''?>">
-                                                            <input type="checkbox" name="ports[]" value="<?=ua_h($port)?>" <?=$isOwn ? 'checked' : ''?>>
-                                                            <span><b><?=ua_h($portConfig['label'])?></b><small>端口 <?=ua_h($port)?><?=$isOwn ? ' · 当前用户已授权' : ' · 可共享'?><?=$otherOwnerCount > 0 ? ' · 另有 ' . ua_h($otherOwnerCount) . ' 个用户' : ''?></small></span>
-                                                        </label>
-                                                    <?php endforeach; ?>
-                                                </div>
-                                                <div class="ports-title top-space">IX 共享线路</div>
-                                                <?php if (!$routeCatalog): ?>
-                                                    <div class="empty">IX 线路目录暂时不可用，保存操作会保留现有线路授权。</div>
-                                                <?php else: ?>
-                                                    <div class="ports">
-                                                        <?php foreach ($routeCatalog as $routeCode => $route): $isOwn = isset($selectedRoutes[$routeCode]); ?>
-                                                            <label class="port shared <?=$isOwn ? 'owned' : ''?>">
-                                                                <input type="checkbox" name="routes[]" value="<?=ua_h($routeCode)?>" <?=$isOwn ? 'checked' : ''?>>
-                                                                <span><b><?=ua_h($route['display_name'])?></b><small><?=ua_h($route['address'])?>:<?=ua_h($route['port'])?><?=$isOwn ? ' · 当前用户' : ' · 可共享'?></small></span>
-                                                            </label>
-                                                        <?php endforeach; ?>
-                                                    </div>
-                                                <?php endif; ?>
-                                                <button class="btn" type="submit">保存用户设置</button>
-                                            </form>
-
-                                            <div class="divider"></div>
-                                            <div class="links">
-                                                <div class="link-row"><b>VMess</b><input id="vmess-<?=ua_h($userId)?>" readonly value="<?=ua_h(ixr_subscription_url($user, 'v2ray'))?>"><button class="btn secondary" type="button" onclick="copyValue('vmess-<?=ua_h($userId)?>',this)">复制</button></div>
-                                                <div class="link-row"><b>Surge</b><input id="surge-<?=ua_h($userId)?>" readonly value="<?=ua_h(ixr_subscription_url($user, 'surge'))?>"><button class="btn secondary" type="button" onclick="copyValue('surge-<?=ua_h($userId)?>',this)">复制</button></div>
-                                            </div>
-                                            <div class="actions">
-                                                <form method="post" onsubmit="return confirm('确定清零该用户的累计流量？')"><input type="hidden" name="csrf" value="<?=ua_h($csrf)?>"><input type="hidden" name="action" value="reset_usage"><input type="hidden" name="user_id" value="<?=ua_h($userId)?>"><button class="btn secondary" type="submit">清零流量</button></form>
-                                                <form method="post" onsubmit="return confirm('确定重置订阅 Token？旧链接会立即失效。')"><input type="hidden" name="csrf" value="<?=ua_h($csrf)?>"><input type="hidden" name="action" value="rotate_token"><input type="hidden" name="user_id" value="<?=ua_h($userId)?>"><button class="btn secondary" type="submit">重置订阅链接</button></form>
-                                                <form method="post" onsubmit="return confirm('确定删除用户？删除前必须先解除全部 IXR 端口和 IX 线路授权。')"><input type="hidden" name="csrf" value="<?=ua_h($csrf)?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="user_id" value="<?=ua_h($userId)?>"><button class="btn red" type="submit">删除用户</button></form>
-                                            </div>
-                                        </div>
+                                        <div class="empty">展开后加载用户详情</div>
                                     </td>
                                 </tr>
                             <?php endforeach; ?>
@@ -311,18 +334,30 @@ $csrf = ixr_csrf_token();
                     </div>
                 </section>
             <?php endif; ?>
+            <nav class="actions" aria-label="用户分页">
+                <?php if ($page > 1): ?><a class="btn secondary" href="?<?=ua_h(http_build_query(['page' => $page - 1, 'q' => $search]))?>">上一页</a><?php endif; ?>
+                <span class="hint">第 <?=ua_h($page)?> / <?=ua_h($pages)?> 页</span>
+                <?php if ($page < $pages): ?><a class="btn secondary" href="?<?=ua_h(http_build_query(['page' => $page + 1, 'q' => $search]))?>">下一页</a><?php endif; ?>
+            </nav>
         <?php endif; ?>
     </main>
 </div>
 <script>
 async function copyValue(id,button){const input=document.getElementById(id);if(!input)return;try{await navigator.clipboard.writeText(input.value);const old=button.textContent;button.textContent='已复制';setTimeout(()=>button.textContent=old,1400)}catch(error){input.select();document.execCommand('copy')}}
-function setUserDetailState(id,open){const detail=document.getElementById(id);if(!detail)return;detail.hidden=!open;document.querySelectorAll('[data-user-toggle]').forEach(button=>{if(button.dataset.userToggle!==id)return;button.setAttribute('aria-expanded',open?'true':'false');button.textContent=open?'收起':'编辑'});const summary=document.querySelector('[data-user-detail="'+id+'"]');if(summary)summary.classList.toggle('expanded',open)}
+async function setUserDetailState(id,open){const detail=document.getElementById(id);if(!detail)return;detail.hidden=!open;document.querySelectorAll('[data-user-toggle]').forEach(button=>{if(button.dataset.userToggle!==id)return;button.setAttribute('aria-expanded',open?'true':'false');button.textContent=open?'收起':'编辑'});const summary=document.querySelector('[data-user-detail="'+id+'"]');if(summary)summary.classList.toggle('expanded',open);if(open&&!detail.dataset.loaded&&!detail.dataset.loading){detail.dataset.loading='1';const cell=detail.querySelector('td');cell.textContent='正在加载…';try{const response=await fetch('?detail='+encodeURIComponent(id.replace('user-detail-','')),{cache:'no-store'});const html=await response.text();if(!response.ok)throw new Error('详情加载失败，请收起后重试');cell.innerHTML=html;detail.dataset.loaded='1'}catch(error){cell.textContent=error.message}finally{delete detail.dataset.loading}}}
 function toggleUserDetail(id){const detail=document.getElementById(id);if(!detail)return;setUserDetailState(id,detail.hidden)}
 document.addEventListener('click',function(event){const row=event.target.closest('.user-summary-row');if(!row||event.target.closest('button,a,input,select,textarea,label,form'))return;toggleUserDetail(row.dataset.userDetail)});
 document.addEventListener('keydown',function(event){const row=event.target.closest('.user-summary-row');if(!row||(event.key!=='Enter'&&event.key!==' '))return;event.preventDefault();toggleUserDetail(row.dataset.userDetail)});
 function openTargetedUser(){const match=window.location.hash.match(/^#user-(\d+)$/);if(match)setUserDetailState('user-detail-'+match[1],true)}
 openTargetedUser();window.addEventListener('hashchange',openTargetedUser);
-document.addEventListener('submit',function(event){const form=event.target;if(form.dataset.submitting==='1'){event.preventDefault();return}form.dataset.submitting='1';setTimeout(()=>form.querySelectorAll('button[type="submit"]').forEach(button=>{button.disabled=true;button.style.opacity='.65'}),0)},true);
+document.addEventListener('submit',async function(event){
+const form=event.target;const detail=form.closest('.user-detail-row');if(!detail||event.defaultPrevented)return;
+event.preventDefault();if(form.dataset.saving)return;form.dataset.saving='1';
+const buttons=[...form.querySelectorAll('button[type="submit"]')];buttons.forEach(button=>button.disabled=true);
+try{const response=await fetch(location.pathname+location.search,{method:'POST',headers:{'X-Requested-With':'fetch'},body:new FormData(form),cache:'no-store'});const result=await response.json();if(!response.ok||!result.success)throw new Error(result.message||'保存失败');const row=document.querySelector('[data-user-detail="'+detail.id+'"]');if(result.deleted){if(row)row.remove();detail.remove()}else{row.outerHTML=result.row;detail.querySelector('td').innerHTML=result.detail;detail.dataset.loaded='1';setUserDetailState(detail.id,true)}let notice=document.getElementById('user-save-notice');if(!notice){notice=document.createElement('div');notice.id='user-save-notice';notice.className='card flash';document.querySelector('.hero').after(notice)}notice.textContent=result.message;if(result.statistics){const metrics=document.querySelectorAll('.summary .metric b');['total','active','ports','routes'].forEach((key,index)=>{if(metrics[index])metrics[index].textContent=result.statistics[key]})}
+}catch(error){alert(error.message)}finally{delete form.dataset.saving;buttons.forEach(button=>button.disabled=false)}
+});
+document.addEventListener('submit',function(event){if(event.target.closest('.user-detail-row'))return;const form=event.target;if(form.dataset.submitting==='1'){event.preventDefault();return}form.dataset.submitting='1';setTimeout(()=>form.querySelectorAll('button[type="submit"]').forEach(button=>{button.disabled=true;button.style.opacity='.65'}),0)},true);
 </script>
 </body>
 </html>
