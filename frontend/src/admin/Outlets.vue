@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
-import { copy } from "../shared";
+import { copy, duration, time } from "../shared";
 import NodeForm from "./NodeForm.vue";
 import SettingField from "./SettingField.vue";
-import { type Node, app, call, change, say, setting, sure, useAction } from "./state";
+import { type Node, STATE, app, call, change, inPool, measure, ms, say, setting, stateOf, sure, useAction, useFreshState } from "./state";
 
 const d = computed(() => app.data!);
 const link = ref("");
@@ -11,6 +11,16 @@ const line = ref(true);
 const form = ref<{ node: Record<string, any>; id: number | null; notes: string[] } | null>(null);
 const { busy, problem, run } = useAction();
 const row = useAction();
+
+useFreshState();
+const probing = useAction();
+const probe = (n?: Node) => probing.run(() => measure(n));
+const stale = (n: Node) => Date.now() - Date.parse(n.status!.exit_checked_at!) > setting("health.ip_cache_seconds") * 1000;
+function uses(n: Node): string {
+  const by = (o: { outlet_type: string; outlet_id: number | null }) => o.outlet_type === "node" && o.outlet_id === n.id;
+  const direct = d.value.ports.filter(by).map((p) => `端口“${p.alias}”`).concat(d.value.rules.filter(by).map((r) => `规则“${r.name}”`));
+  return direct.concat(n.enabled ? d.value.pools.filter((p) => inPool(n, p)).map((p) => `池 ${p.name}`) : []).join("、");
+}
 
 const importLink = () => run(async () => {
   const r = await call("POST", "/nodes/parse", { link: link.value.trim() });
@@ -49,31 +59,41 @@ const remove = (n: Node) => row.run(async () => {
     <span v-if="!setting('entry.ix_port')" class="hint">（要先在下方填写监听端口）</span>
   </div>
   <div class="card flush">
-    <div class="section-head pad"><h3>全部出口节点</h3><span class="hint">IXR 服务器到落地节点的配置，点“落地配置”修改</span></div>
+    <div class="section-head pad"><h3>全部出口节点</h3><div class="actions"><span class="hint">IXR 服务器到落地节点的配置，点“落地配置”修改</span><button type="button" class="btn" :disabled="probing.busy.value || !d.nodes.length" @click="probe()">{{ probing.busy.value ? "正在测速…" : "穿透测速" }}</button></div></div>
     <div class="table-wrap">
-      <table class="usage-table">
-        <thead><tr><th>出口名称</th><th>落地地址</th><th>落地 UUID</th><th>状态</th><th>IX 线路</th><th>操作</th></tr></thead>
+      <table class="usage-table outlet-table">
+        <thead><tr><th>出口名称</th><th>落地地址</th><th>状态</th><th>真实出口 IP</th><th>落地 UUID</th><th>IX 线路</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="n in d.nodes" :key="n.id">
-            <td><button type="button" class="link" @click="edit(n)">{{ n.name }}</button></td>
-            <td><div class="user-identity"><b>{{ n.address }}:{{ n.port }}</b><span>vmess · {{ n.network }}{{ n.tls ? " + TLS" : "" }} · 探测端口 {{ n.probe_port ?? "—" }}</span></div></td>
+            <td><div class="user-identity"><button type="button" class="link" @click="edit(n)">{{ n.name }}</button><span class="wrap">{{ uses(n) || "未被使用" }}</span></div></td>
+            <td><div class="user-identity"><b>{{ n.address }}:{{ n.port }}</b><span>vmess · {{ n.network }}{{ n.tls ? " + TLS" : "" }} · 探测端口 {{ n.probe_port ?? "—" }}</span><span v-if="n.status?.resolved_ip && n.status.resolved_ip !== n.address">解析为 {{ n.status.resolved_ip }}</span></div></td>
+            <td><div class="user-identity"><div><span class="status-badge" :class="stateOf(n)">{{ STATE[stateOf(n)] }}</span></div><span>TCP {{ ms(n.status?.latency_ms) }}</span></div></td>
+            <td>
+              <div v-if="n.status?.exit_checked_at" class="user-identity">
+                <b>{{ n.status.exit_ip ?? "获取超时或不通" }}</b>
+                <div v-if="n.status.exit_ip && n.status.resolved_ip"><span class="status-badge" :class="n.status.exit_ip === n.status.resolved_ip ? 'ok' : 'watching'">{{ n.status.exit_ip === n.status.resolved_ip ? "一致" : "不一致" }}</span></div>
+                <span :title="time(n.status.exit_checked_at)">{{ n.status.exit_ip ? `访问 ${ms(n.status.exit_ms)} · ` : "" }}{{ duration(n.status.exit_checked_at) }}前{{ stale(n) ? "（已过期）" : "" }}</span>
+              </div>
+              <span v-else class="hint">未测速</span>
+            </td>
             <td><div class="user-identity"><code>{{ uuids[n.id] ?? "••••••••" }}</code><span class="actions">
               <button type="button" class="link" :disabled="row.busy.value" @click="showUuid(n)">{{ uuids[n.id] ? "隐藏" : "显示" }}</button>
               <button type="button" class="link" :disabled="row.busy.value" @click="copyUuid(n)">复制</button>
             </span></div></td>
-            <td><span class="status-badge" :class="n.enabled ? 'on' : 'off'">{{ n.enabled ? "已启用" : "已停用" }}</span></td>
             <td>{{ n.line_id ? `已开通 · ${n.grants} 个授权` : "未开通" }}</td>
             <td><div class="actions">
               <button type="button" class="btn compact" :disabled="row.busy.value" @click="edit(n)">落地配置</button>
+              <button type="button" class="btn ghost compact" :disabled="probing.busy.value || !n.enabled" @click="probe(n)">测速</button>
               <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="copyLink(n)">复制落地链接</button>
               <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="setLine(n)">{{ n.line_id ? "关闭线路" : "开通线路" }}</button>
               <button type="button" class="btn red compact" :disabled="row.busy.value" @click="remove(n)">删除</button>
             </div></td>
           </tr>
-          <tr v-if="!d.nodes.length"><td colspan="6" class="empty">还没有出口节点，先在上方添加。</td></tr>
+          <tr v-if="!d.nodes.length"><td colspan="7" class="empty">还没有出口节点，先在上方添加。</td></tr>
         </tbody>
       </table>
     </div>
+    <p class="hint pad">“不一致”表示访问外网时用的 IP 和落地地址解析出的 IP 不同，中转或多 IP 的机器属于正常情况。</p>
   </div>
   <div class="card">
     <h3>IX 共享入口</h3>

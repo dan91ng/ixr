@@ -41,6 +41,7 @@ def integer(lo: int, hi: int) -> Callable[[Any], int]:
         if not lo <= v <= hi:
             raise ValueError(f"必须在 {lo} 到 {hi} 之间")
         return v
+    check.form = {"kind": "number", "min": lo, "max": hi}
     return check
 
 
@@ -50,11 +51,15 @@ def boolean(v):
     return v
 
 
+boolean.form = {"kind": "switch"}
+
+
 def choice(*values: str):
     def check(v):
         if v not in values:
             raise ValueError("可选值：" + "、".join(values))
         return v
+    check.form = {"kind": "choice", "options": list(values)}
     return check
 
 
@@ -101,10 +106,16 @@ def networks(v):
     return list(dict.fromkeys(map(str, nets)))
 
 
+networks.form = {"kind": "list"}
+
+
 def ports(v):
     if not isinstance(v, list):
         raise ValueError("必须是端口列表")
     return sorted({integer(1, 65535)(x) for x in v})
+
+
+ports.form = {"kind": "numbers"}
 
 
 def zone(v):
@@ -138,6 +149,10 @@ class Spec:
     help: str = ""
     optional: bool = False  # None is a legal value and means "not set"
     xray: bool = False  # ★: changes the generated Xray configuration, so it is versioned and rolled back
+
+    @property
+    def form(self) -> dict[str, Any]:
+        return getattr(self.check, "form", {"kind": "text"})
 
     def clean(self, value: Any) -> Any:
         if value is None or (self.optional and value == ""):

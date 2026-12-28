@@ -10,6 +10,7 @@ from sqlalchemy import text
 from ixr import api, auth, errors, portal, subscription
 from ixr.config import ServerConfig
 from ixr.db import lifecycle
+from ixr.monitor import Monitor
 from ixr.net import Gate
 from ixr.xray.apply import Applier
 from ixr.xray.runtime import Service
@@ -48,10 +49,13 @@ def create_app(cfg: ServerConfig, service: Service | None = None):
         with lifecycle.exclusive(cfg):
             db = app.state.db = lifecycle.open_database(cfg)
             applier = app.state.applier = Applier(cfg, db, service)
+            monitor = app.state.monitor = Monitor(db, applier)
             applier.start()
+            monitor.start()
             try:
                 yield
             finally:
+                monitor.close()
                 applier.close()
                 db.close()
 

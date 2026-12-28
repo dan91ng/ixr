@@ -341,7 +341,9 @@ class NodeStatus(Base):
     __tablename__ = "node_status"
     __table_args__ = (CheckConstraint(one_of("state", "unknown", "ok", "watching", "offline"), "state"),)
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    fingerprint: Mapped[str | None]  # of the node's settings when this was measured
     state: Mapped[str] = mapped_column(default="unknown")
+    state_since: Mapped[datetime | None]
     latency_ms: Mapped[int | None]
     ok_count: Mapped[int] = mapped_column(default=0)
     fail_count: Mapped[int] = mapped_column(default=0)
@@ -349,6 +351,7 @@ class NodeStatus(Base):
     resolved_ip: Mapped[str | None]
     resolved_at: Mapped[datetime | None]
     exit_ip: Mapped[str | None]
+    exit_ms: Mapped[int | None]  # from the request to the answer, through the node
     exit_checked_at: Mapped[datetime | None]
 
 

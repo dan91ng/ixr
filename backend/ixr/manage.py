@@ -254,18 +254,14 @@ def save_port(s: Session, cfg: ServerConfig, d: PortIn, port_id: int | None = No
     p = _get(s, Port, port_id, "端口") if port_id else None
     alias = visible_name("alias", "别名", d.alias)
     check_port("port", d.port, taken_ports(s, cfg, but_port=port_id), in_use_already=bool(p and p.enabled and p.port == d.port))
-    node_id = pool_id = None
-    if d.outlet_type == "node":
-        node_id = _get(s, Node, d.outlet_id or 0, "所选出口节点").id
-    elif d.outlet_type == "pool":
-        pool_id = _get(s, Pool, d.outlet_id, "所选池").id if d.outlet_id else s.scalar(select(Pool.id).where(Pool.is_system))
-    elif d.outlet_type != "block":
-        raise bad("outlet_type", "默认出口只能是节点、池或阻断")
+    from ixr.routing import outlet  # it builds on this module
+    to = outlet(s, d.outlet_type, d.outlet_id, local=False)
     if p is None:
         p = Port()
         s.add(p)
     p.port, p.alias, p.enabled = d.port, alias, d.enabled
-    p.outlet_type, p.outlet_node_id, p.outlet_pool_id = d.outlet_type, node_id, pool_id
+    for k, v in to.items():
+        setattr(p, k, v)
     s.flush()
     return p
 

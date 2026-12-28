@@ -2,7 +2,7 @@
 :root { --bg: #f4f7fb; --card: #fff; --text: #172033; --muted: #64748b; --line: #e5eaf3; --blue: #2563eb; --green: #15803d; --red: #dc2626; --amber: #f59e0b; --shadow: 0 12px 30px #1f293714; --side: clamp(218px, 15vw, 280px); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", Arial, "Microsoft YaHei", sans-serif; }
-button, input, select { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: .65; cursor: default; }
 :focus-visible { outline: 3px solid #60a5fa; outline-offset: 2px; }
@@ -60,14 +60,18 @@ h2, h3 { margin: 0; }
 .metric b.small { font-size: 16px; }
 .metric.good b { color: #047857; }
 .metric.warn b { color: #b45309; }
-.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 420px); gap: 16px; }
+.metric.bad b { color: #b91c1c; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) clamp(280px, 34%, 420px); gap: 16px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .field > label:first-child, .ports-title { display: block; font-size: 13px; font-weight: 800; color: #334155; margin-bottom: 6px; }
 .field { margin-bottom: 12px; }
 .field.span { grid-column: 1 / -1; }
 .usage-table .link, .usage-table .user-identity { white-space: nowrap; }
-.field > input, .field > select, .line-form input, .search input { width: 100%; border: 1px solid #d8deea; border-radius: 11px; padding: 10px 11px; background: #fff; }
+.field > input, .field > select, .field > textarea, .line-form input, .search input { width: 100%; border: 1px solid #d8deea; border-radius: 11px; padding: 10px 11px; background: #fff; }
+.field > textarea { font: 13px/1.6 ui-monospace, Consolas, monospace; resize: vertical; }
+.field > :disabled { background: #f1f5f9; color: var(--muted); }
+.rule.off { opacity: .72; }
 .field .hint { display: block; margin-top: 5px; }
 .field .btn { margin-top: 10px; }
 .check { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 800; min-height: 42px; }
@@ -108,7 +112,10 @@ h4 { margin: 14px 0 10px; font-size: 15px; }
 .node-row b { overflow-wrap: anywhere; text-align: right; }
 .status-badge, .status { display: inline-flex; border-radius: 99px; padding: 5px 10px; font-size: 12px; font-weight: 900; white-space: nowrap; }
 .status-badge.on, .status.active { background: #dcfce7; color: #166534; }
-.status-badge.off { background: #e2e8f0; color: #334155; }
+.status-badge.off, .status-badge.unknown, .status-badge.disabled { background: #e2e8f0; color: #334155; }
+.status-badge.ok { background: #dcfce7; color: #166534; }
+.status-badge.watching { background: #fef3c7; color: #92400e; }
+.status-badge.offline { background: #fee2e2; color: #991b1b; }
 .status.disabled, .status.expired, .status.quota_exhausted { background: #fee2e2; color: #991b1b; }
 .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
 .tab { text-decoration: none; color: #334155; background: #e8eef8; border: 1px solid #d7deeb; border-radius: 13px; padding: 10px 14px; font-weight: 900; }
@@ -118,6 +125,8 @@ h4 { margin: 14px 0 10px; font-size: 15px; }
 table { width: 100%; border-collapse: collapse; }
 .usage-table { min-width: 760px; }
 .user-table { min-width: 1080px; }
+.outlet-table { min-width: 1180px; }
+.usage-table .user-identity .wrap { white-space: normal; max-width: 220px; }
 th, td { padding: 12px 14px; border-bottom: 1px solid #e8edf5; text-align: left; vertical-align: middle; }
 th { background: #f8fafc; color: var(--muted); font-size: 12px; font-weight: 900; white-space: nowrap; }
 tbody tr:last-child td { border-bottom: 0; }
@@ -159,3 +168,6 @@ dialog h3 { margin-bottom: 14px; }
   .grid, .grid.four, .link-row, .link-row.grant { grid-template-columns: minmax(0, 1fr); }
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.pool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0 16px; align-items: start; }
+.save-bar { position: sticky; bottom: 12px; }

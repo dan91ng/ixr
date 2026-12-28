@@ -14,20 +14,33 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ixr import __version__, audit, auth, manage, revisions, subscription, traffic, vmess
+from ixr import __version__, audit, auth, manage, monitor, revisions, routing, subscription, traffic, vmess
 from ixr.auth import PasswordIn
-from ixr.db.models import Admin, ConfigRevision, Grant, Job, Line, Node, Pool, Port, Rule, TrafficCounter, User
+from ixr.db.models import (
+    Admin,
+    ConfigRevision,
+    Grant,
+    Job,
+    Line,
+    Node,
+    NodeStatus,
+    Pool,
+    PoolMember,
+    Port,
+    Rule,
+    TrafficCounter,
+    User,
+)
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, PortIn, UserIn
+from ixr.routing import OrderIn, PoolIn, RuleIn
 from ixr.settings import store
-from ixr.settings.registry import SETTINGS
+from ixr.settings.registry import GROUPS, SETTINGS
 from ixr.xray.render import user_status
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(auth.admin_only)])
-# The rest of the registry gets its page together with routing.
-SHOWN_SETTINGS = ["system.panel_name", "system.public_url", "system.timezone", "system.monitor_url", "entry.ixr_address",
-                  "entry.ix_address", "entry.ix_port"]
+SHOWN_SETTINGS = [k for k, spec in SETTINGS.items() if spec.group != "backup"]  # there are no backups yet
 
 
 def _change(request: Request, action: str, work, summary) -> JSONResponse:
@@ -78,6 +91,10 @@ def overview(request: Request):
                                      .group_by(Grant.port_id)).all())
         moved = {(c.dimension, c.object_id): c.total_up + c.total_down for c in s.scalars(select(TrafficCounter))}
         lines = {x.node_id: x for x in s.scalars(select(Line).where(Line.deleted_at.is_(None), Line.enabled))}
+        status = {x.node_id: x for x in s.scalars(select(NodeStatus))}
+        members: dict[int, list[int]] = defaultdict(list)
+        for m in s.scalars(select(PoolMember)):
+            members[m.pool_id].append(m.node_id)
         nodes = []
         for n in s.scalars(select(Node).where(Node.deleted_at.is_(None)).order_by(Node.name)):
             line = lines.get(n.id)
@@ -85,21 +102,34 @@ def overview(request: Request):
             nodes.append({"id": n.id, "name": n.name, "enabled": n.enabled, "address": n.address, "port": n.port,
                           "network": n.params["network"], "tls": n.params["tls"], "probe_port": n.probe_port,
                           "line_id": line.id if line else None, "grants": grants.get(line.id, 0) if line else 0,
+                          "status": _status(n, status.get(n.id)),
                           "traffic": moved.get(("node", n.id), 0)})
         ports = [{"id": p.id, "port": p.port, "alias": p.alias, "enabled": p.enabled, "outlet_type": p.outlet_type,
                   "outlet_id": p.outlet_node_id or p.outlet_pool_id, "grants": port_grants.get(p.id, 0),
                   "traffic": moved.get(("port", p.id), 0)}
                  for p in s.scalars(select(Port).where(Port.deleted_at.is_(None)).order_by(Port.port))]
-        pools = [{"id": p.id, "name": p.name} for p in s.scalars(select(Pool).order_by(Pool.id))]
+        pools = [{"id": p.id, "name": p.name, "keyword": p.keyword, "is_system": p.is_system, "member_ids": members[p.id],
+                  "fallback_node_id": p.fallback_node_id} for p in s.scalars(select(Pool).order_by(Pool.id))]
+        rules = [{"id": r.id, "port_id": r.port_id, "name": r.name, "enabled": r.enabled, "match_all": r.match_all,
+                  "domains": r.domains, "ips": r.ips, "outlet_type": r.outlet_type,
+                  "outlet_id": r.outlet_node_id or r.outlet_pool_id, "outlet_ip": r.outlet_ip}
+                 for r in s.scalars(select(Rule).order_by(Rule.sort_order, Rule.id))]
         values = store.get_many(s, SHOWN_SETTINGS)
         users = s.scalar(select(func.count()).select_from(User).where(User.deleted_at.is_(None), User.kind == "normal"))
         waiting = revisions.pending(s)
         job = s.scalar(select(Job.id).where(Job.queue == "config", Job.state.in_(("queued", "running"))).order_by(Job.id.desc()))
     return {"problem": st.applier.problem, "waiting": waiting, "job": job,
-            "nodes": nodes, "ports": ports,
+            "nodes": nodes, "ports": ports, "rules": rules, "local_ips": routing.local_ips(),
             "pools": pools, "user_count": users, "traffic": sum(v for (d, _), v in moved.items() if d == "port"),
-            "settings": [{"key": k, "label": SETTINGS[k].label, "help": SETTINGS[k].help, "value": v,
-                          "number": k == "entry.ix_port"} for k, v in values.items()]}
+            "settings": [{"key": k, "group": GROUPS[SETTINGS[k].group], "label": SETTINGS[k].label, "help": SETTINGS[k].help,
+                          "optional": SETTINGS[k].optional, "value": v, **SETTINGS[k].form} for k, v in values.items()]}
+
+
+def _status(n: Node, st: NodeStatus | None) -> dict[str, Any] | None:
+    if st is None or not n.enabled or st.fingerprint != monitor.fingerprint(n):
+        return None  # nothing measured yet with the present settings
+    return {k: getattr(st, k) for k in ("state", "state_since", "latency_ms", "checked_at", "resolved_ip", "exit_ip", "exit_ms",
+                                        "exit_checked_at")}
 
 
 @router.put("/settings")
@@ -165,6 +195,52 @@ class LineIn(BaseModel):
 def line(request: Request, node_id: int, body: LineIn, confirm: bool = False):
     return _change(request, "line_changed", lambda s: manage.set_line(s, node_id, body.enabled, confirm),
                    lambda n: f"{'开通' if body.enabled else '关闭'}线路“{n.name}”")
+
+
+class ProbeIn(BaseModel):
+    node_id: int | None = None  # empty: all
+
+
+@router.post("/probe", status_code=202)
+def probe(request: Request, body: ProbeIn):
+    """Measures through the nodes in the background; poll /jobs/{id}."""
+    return {"job": request.app.state.monitor.request(request.state.actor.name, body.node_id)}
+
+
+# ---------- rules and pools ----------
+@router.post("/rules")
+def add_rule(request: Request, body: RuleIn):
+    return _change(request, "rule_added", lambda s: routing.save_rule(s, body), lambda r: f"新增规则“{r.name}”")
+
+
+@router.put("/rules/{rule_id}")
+def edit_rule(request: Request, rule_id: int, body: RuleIn):
+    return _change(request, "rule_changed", lambda s: routing.save_rule(s, body, rule_id), lambda r: f"修改规则“{r.name}”")
+
+
+@router.delete("/rules/{rule_id}")
+def delete_rule(request: Request, rule_id: int):
+    return _change(request, "rule_deleted", lambda s: routing.delete_rule(s, rule_id), lambda r: f"删除规则“{r.name}”")
+
+
+@router.put("/rules-order")
+def order_rules(request: Request, body: OrderIn):
+    return _change(request, "rules_ordered", lambda s: routing.order_rules(s, body), "调整规则顺序")
+
+
+@router.post("/pools")
+def add_pool(request: Request, body: PoolIn):
+    return _change(request, "pool_added", lambda s: routing.save_pool(s, body), lambda p: f"新增自动池“{p.name}”")
+
+
+@router.put("/pools/{pool_id}")
+def edit_pool(request: Request, pool_id: int, body: PoolIn):
+    return _change(request, "pool_changed", lambda s: routing.save_pool(s, body, pool_id), lambda p: f"修改自动池“{p.name}”")
+
+
+@router.delete("/pools/{pool_id}")
+def delete_pool(request: Request, pool_id: int):
+    return _change(request, "pool_deleted", lambda s: routing.delete_pool(s, pool_id), lambda p: f"删除自动池“{p.name}”")
 
 
 # ---------- ports ----------

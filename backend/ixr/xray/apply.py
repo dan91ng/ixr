@@ -4,6 +4,7 @@ The database is the truth. A change that needs a restart is saved as a pending v
 and, if Xray does not come up with it, returns the database and Xray to the last version that worked.
 """
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -171,6 +172,16 @@ class Applier:
             except Exception as e:
                 self.problem = f"启动时应用 Xray 配置失败：{e}"
                 log.exception("启动时应用 Xray 配置失败")
+
+    def running(self) -> tuple[int, str] | None:
+        """Names what is running right now, if that is exactly what the database says; otherwise None."""
+        with self.lock:
+            with self.db.read() as s:
+                want = structure(render(s, self.cfg.xray.api))
+            old = self._on_disk()
+            if self.marker.exists() or old is None or structure(old) != want or not (pid := self.service.pid()):
+                return None
+            return pid, hashlib.sha256(dump(want)).hexdigest()
 
     def _sample(self) -> traffic.Sample | None:
         try:

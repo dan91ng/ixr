@@ -144,6 +144,64 @@ def test_rules_pools_and_dn42(ready, clients, db):
     assert c.go(MAIN, "172.20.5.5") == "node3" and c.go(MAIN, "11.22.7.7") == "node2" and c.go(MAIN) == "node1"
 
 
+def test_rules_through_the_interface(ready, clients):
+    """Order, conditions, switch, pools: what the page saves is what the traffic does."""
+    def rule(name, **kw):
+        return {"port_id": ready.port, "name": name, **kw}
+    first = ready("POST", "/rules", rule("a", domains="domain:video.example", outlet_type="node", outlet_id=ready.nodes[2]))["id"]
+    second = ready("POST", "/rules", rule("b", domains="keyword:video", outlet_type="node", outlet_id=ready.nodes[3]))["id"]
+    pool = ready("POST", "/pools", {"name": "one", "member_ids": [ready.nodes[1]]})["id"]
+    ready("POST", "/rules", rule("c", ips="IP-CIDR,11.22.7.0/24,no-resolve", outlet_type="pool", outlet_id=pool))
+    rest = ready("POST", "/rules", rule("d", match_all=True, outlet_type="block"))["id"]
+    c = clients(ready.links(ready.alice))
+    until(lambda: c.go(MAIN, "11.22.7.7") == "node1")
+    assert c.go_all(*((MAIN, x) for x in ("www.video.example", "video.example.net", "other.example"))) == [
+        "node2", "node3", "blocked"]
+
+    ids = [r["id"] for r in ready.overview["rules"] if r["port_id"] == ready.port]
+    assert ids[:2] == [first, second]
+    ready("PUT", "/rules-order", {"port_id": ready.port, "ids": [second, first, *ids[2:]]})
+    assert c.go(MAIN, "www.video.example") == "node3"
+    pid = ready.service.pid()
+    # A new name does not disturb anybody.
+    assert ready("PUT", f"/rules/{rest}", rule("all", match_all=True, outlet_type="block"))["applied"] == "none"
+    assert ready.service.pid() == pid
+    ready("PUT", f"/rules/{second}", rule("b", enabled=False, domains="keyword:video", outlet_type="block"))
+    ready("DELETE", f"/rules/{rest}")
+    assert c.go(MAIN, "www.video.example") == "node2" and pool_up(c) in ("node1", "node2", "node3")
+    if ips := ready.overview["local_ips"]:
+        local = rule("local", domains="domain:here.example", outlet_type="local_ip", outlet_ip=ips[0])
+        assert ready("POST", "/rules", local)["job"]
+    r = ready("POST", "/rules", rule("x", ips="geoip:nowhere", outlet_type="block"), status=409)
+    assert "NOWHERE" in r["error"]["message"].upper()
+    assert ready("DELETE", f"/pools/{pool}", status=409)["error"]["code"] == "in_use"
+
+
+def test_measuring_through_the_nodes(ready, landing):
+    def nodes():
+        return {n: next(x["status"] for x in ready.overview["nodes"] if x["id"] == i) for n, i in ready.nodes.items()}
+    monitor = ready.http.app.app.app.state.monitor
+    ready("PUT", "/settings", {"health.ip_check_url": "http://ip.example.com/ip"})
+    job = ready("POST", "/probe", {})["job"]
+    assert job["message"] == "测速完成，3 个节点都能正常访问"
+    for n, st in nodes().items():
+        assert (st["state"], st["resolved_ip"], st["exit_ip"]) == ("ok", "127.0.0.1", f"203.0.113.{n}")
+        assert st["latency_ms"] >= 1 and st["exit_ms"] >= 1 and st["checked_at"] and st["exit_checked_at"]
+    try:
+        landing.procs[2].stop()
+        assert "1 个不通：节点 2" in ready("POST", "/probe", {"node_id": ready.nodes[2]})["job"]["message"]
+        assert nodes()[2]["state"] == "watching" and nodes()[2]["exit_ip"] is None and nodes()[1]["exit_ip"]
+        pid = ready.service.pid()
+        monitor.check()
+        monitor.check()
+        assert nodes()[2]["state"] == "offline" and nodes()[3]["state"] == "ok" and ready.service.pid() == pid
+    finally:
+        landing.procs[2].restart()
+    until(lambda: monitor.check() or nodes()[2]["state"] == "ok")
+    ready.http.post("/api/admin/ports", json={"port": free_port(), "alias": "later"}, params={"apply": "later"})
+    assert "还没有生效" in ready("POST", "/probe", {}, stage="failed")["job"]["message"]
+
+
 def test_all_nodes_down_blocks(ready, clients, landing):
     c = clients(ready.links(ready.alice))
     pool_up(c)

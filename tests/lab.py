@@ -121,7 +121,10 @@ class _Echo(socketserver.BaseRequestHandler):
     def handle(self):
         try:
             while data := self.request.recv(65536):
-                if data.startswith(b"GET "):  # Xray's own latency probe
+                if data.startswith(b"GET /ip"):  # tells the visitor's address; every node has its own
+                    ip = "203.0.113." + self.server.who[-1]
+                    self.request.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(ip)}\r\n\r\n{ip}".encode())
+                elif data.startswith(b"GET "):  # Xray's own latency probe
                     self.request.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 else:
                     self.request.sendall(self.server.who.encode() + b"|" + data)
@@ -138,6 +141,7 @@ def make_cert(d: Path) -> str:
     out = json.loads(subprocess.run([XRAY, "tls", "cert", "-domain=node.example.com"], capture_output=True, text=True,
                                     check=True).stdout)
     cert, key = "\n".join(out["certificate"]) + "\n", "\n".join(out["key"]) + "\n"
+    key = key.replace("RSA PRIVATE KEY", "PRIVATE KEY")  # Xray's heading does not fit the content; only Go overlooks that
     (d / "cert.pem").write_text(cert)
     (d / "key.pem").write_text(key)
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
