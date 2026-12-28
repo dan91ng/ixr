@@ -8,7 +8,7 @@ for p in /opt/ixr-manager /opt/ixr /etc/ixr /var/lib/ixr /etc/systemd/system/xra
   [ ! -e $p ] || { echo "$p exists, refusing" >&2; exit 1; }
 done
 here=$(cd "$(dirname "$0")" && pwd); python=$2
-work=$(mktemp -d); tar -xzf "$1" -C "$work"; pkg=$(echo "$work"/ixr-*)
+work=$(mktemp -d -p /dev/shm); tar -xzf "$1" -C "$work"; pkg=$(echo "$work"/ixr-*)
 bad=0
 check() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; bad=1; fi; }
 # A copy of the package that shares the big files (hard links). The small ones the tests change are real copies.

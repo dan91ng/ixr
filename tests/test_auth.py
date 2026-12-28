@@ -44,6 +44,7 @@ def actions(db):
 def test_hashes():
     h = passwords.hash_password("geheim123")
     assert h.startswith("$argon2id$") and passwords.verify(h, "geheim123") and not passwords.verify(h, "geheim124")
+    assert all(re.fullmatch(r"[A-Za-z0-9]{16}", passwords.generate()) for _ in range(200))
     assert not passwords.outdated(h) and not passwords.verify(None, "x") and not passwords.verify("junk", "x")
 
 

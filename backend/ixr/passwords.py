@@ -11,8 +11,8 @@ _one_at_a_time = threading.Lock()
 
 
 def generate() -> str:
-    """For accounts whose password is shown once: 96 random bits."""
-    return secrets.token_urlsafe(12)
+    """16 letters and digits (about 92 bits), without the ones that look alike."""
+    return "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789") for _ in range(16))
 
 
 def hash_password(password: str) -> str:
