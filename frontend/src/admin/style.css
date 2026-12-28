@@ -192,3 +192,13 @@ a.btn { text-align: center; }
 .line-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 12px; align-items: center; border-top: 1px dashed #dbe3ef; padding: 10px 0; }
 .line-row input { min-width: 0; border: 1px solid #d8deea; border-radius: 11px; padding: 9px 11px; background: #fff; }
 @media (max-width: 620px) { .line-row { grid-template-columns: minmax(0, 1fr); } .link-row + .note .line-form { flex-wrap: wrap; } }
+.chart-of { font-size: 13px; font-weight: 800; }
+.chart-of select { border: 1px solid #d8deea; border-radius: 10px; padding: 7px 9px; background: #fff; max-width: 260px; }
+.steps { margin: 0 0 10px; padding-left: 20px; line-height: 1.8; }
+.ticks { display: flex; gap: 2px; align-items: stretch; height: 26px; }
+.ticks i { flex: 1 1 0; max-width: 14px; border-radius: 3px; background: #16a34a; }
+.ticks i.watching { background: #f59e0b; }
+.ticks i.offline { background: #dc2626; }
+.tests { max-height: 340px; overflow-y: auto; }
+.link.small { font-size: 12px; }
+.link.bad { color: #b91c1c; }

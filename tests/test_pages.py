@@ -6,8 +6,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from conftest import PASSWORD, ROOT
@@ -22,7 +24,7 @@ UID = "44444444-4444-4444-8444-444444444444"
 MENU = {
     "线路总览": "dashboard", "流量统计": "usage", "统一出口管理": "outlets", "IXR 端口路由": "ports", "IXR 自动出口池": "pools",
     "新增 IXR 端口": "add-port", "DNS 服务器": "dns", "用户与配额": "users", "使用教程": "tutorials", "系统设置": "settings",
-    "配置版本": "versions", "操作记录": "audit", "备份": "backups",
+    "配置版本": "versions", "操作记录": "audit", "备份": "backups", "通知": "notify",
 }
 expect.set_options(timeout=10 * SECONDS)
 
@@ -264,6 +266,100 @@ def test_settings_records_and_two_step(admin, visit):
         expect(page.get_by_role("button", name="启用两步验证")).to_be_visible()
     go(page, "操作记录")
     expect(page.locator(".main")).to_contain_text("两步验证")
+
+
+def test_charts_and_availability(admin, visit):
+    page = admin
+    go(page, "流量统计")
+    chart = page.get_by_role("img", name=re.compile("流量图"))
+    expect(chart).to_be_visible()
+    expect(page.locator(".ranking li")).to_have_count(2)
+    for name, columns in (("24 小时", 24), ("7 天", 7), ("30 天", 30)):
+        page.get_by_role("button", name=name, exact=True).click()
+        expect(chart.locator("path.down")).to_have_count(columns)
+        expect(chart.locator("path.up")).to_have_count(columns)
+    box = chart.bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 80)
+    expect(page.locator(".chart-tip")).to_contain_text("合计")
+    today = time.strftime("%m-%d", time.gmtime(time.time() + 8 * 3600))
+    expect(chart.locator("text").filter(has_text=re.compile(r"^\d\d-\d\d$")).first).to_be_visible()
+    page.get_by_text("用表格查看").click()
+    expect(page.locator(".chart-table tbody tr").last).to_contain_text(today)
+    page.get_by_role("button", name="自定义", exact=True).click()
+    page.get_by_role("button", name="查看", exact=True).click()
+    expect(chart.locator("path.down")).to_have_count(14)
+    page.get_by_label("对象", exact=True).select_option(label="alice（alice）")
+    expect(page.locator(".ranking li")).to_have_count(4)
+    page.get_by_label("统计", exact=True).select_option(label="出口节点")
+    expect(page.locator(".ranking")).not_to_contain_text("IX ·")
+    assert page.locator(".ranking li").count() >= 3  # the deleted node of another test may be there: probes are traffic, too
+    expect(page.locator(".chart-table tbody tr")).to_have_count(14)
+
+    go(page, "统一出口管理")
+    page.get_by_role("button", name="香港 01 的可用性记录").click()
+    dialog = page.get_by_role("dialog", name="可用性记录：香港 01")
+    dialog.get_by_role("button", name="现在测试").click()
+    expect(dialog.locator("tbody .status-badge.ok").first).to_be_visible(timeout=40 * SECONDS)
+    expect(dialog.locator(".metric").first).to_contain_text("100.0%")
+    dialog.get_by_role("button", name="关闭").last.click()
+
+    phone = visit("/", 375, 812, has_touch=True, is_mobile=True, device_scale_factor=2)
+    sign_in(phone, "bobby")
+    expect(phone.get_by_role("img", name=re.compile("流量图")).locator("path.down")).to_have_count(7)
+    expect(phone.locator(".ranking li")).to_have_count(4)
+    expect(phone.get_by_label("Clash 订阅链接")).to_have_value(re.compile("format=clash$"))
+    expect(phone.get_by_label("sing-box 订阅链接")).to_have_value(re.compile("format=sing-box$"))
+    fits(phone)
+
+
+def test_telegram_and_rules(admin):
+    page, got = admin, []
+
+    class Telegram(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *_):
+            pass
+    server = HTTPServer(("127.0.0.1", 0), Telegram)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        go(page, "通知")
+        page.get_by_label("Telegram 接口地址").fill(f"http://127.0.0.1:{server.server_address[1]}")
+        page.get_by_label("接收会话").fill("4242")
+        page.get_by_label("用户快到期").uncheck()
+        page.get_by_role("button", name="保存", exact=True).click()
+        said(page, "已保存")
+        page.get_by_label("机器人令牌").fill("123456789:" + "x" * 31 + "wxyz")
+        page.get_by_role("button", name="保存令牌").click()
+        expect(page.locator(".main")).to_contain_text("••••••wxyz")
+        expect(page.get_by_label("机器人令牌")).to_have_value("")
+        page.get_by_role("button", name="发送测试消息").click()
+        said(page, "测试消息已发出")
+        assert got[0]["chat_id"] == "4242" and "测试消息" in got[0]["text"]
+        page.reload()
+        expect(page.get_by_label("用户快到期")).not_to_be_checked()
+        page.get_by_role("button", name="移除机器人").click()
+        page.get_by_role("dialog", name="移除机器人").get_by_role("button", name="移除").click()
+        expect(page.get_by_role("button", name="发送测试消息")).to_have_count(0)
+    finally:
+        server.shutdown()
+        server.server_close()
+    go(page, "系统设置")
+    rules = page.get_by_label("Clash 和 sing-box 的规则")
+    before = rules.input_value()
+    page.get_by_role("button", name="保存设置").click()
+    expect(page.get_by_role("alert")).to_contain_text("没有需要保存的修改")
+    rules.fill(before + "\nDOMAIN,late.example.com,DIRECT")
+    page.get_by_role("button", name="保存设置").click()
+    expect(page.get_by_role("alert")).to_contain_text("最后一行必须是 MATCH")
+    rules.fill("DOMAIN,first.example.com,DIRECT\n" + before)
+    page.get_by_role("button", name="保存设置").click()
+    said(page, "已保存")
+    expect(rules).to_have_value("DOMAIN,first.example.com,DIRECT\n" + before)
 
 
 def test_tutorial_on_a_phone(admin, visit):

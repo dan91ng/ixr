@@ -214,7 +214,7 @@ def test_subscription_errors(cfg, db):
     with TestClient(create_app(cfg), client=("127.0.0.1", 5)) as c:
         assert c.get("/subscription.php").status_code == 404
         assert c.get(f"/subscription.php?token={'0' * 64}").status_code == 404
-        assert c.get(f"/subscription.php?token={token}&format=clash").status_code == 400
+        assert c.get(f"/subscription.php?token={token}&format=quantumult").status_code == 400
         assert c.get(f"/subscription.php?token={token}&format=surge").status_code == 503  # no public address yet
         with db.write() as s:
             s.get_one(User, u.id).enabled = False

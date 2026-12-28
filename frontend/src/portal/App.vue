@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import CopyButton from "../CopyButton.vue";
-import { ApiError, STATUS, api, bytes, messageOf, remaining, session, time } from "../shared";
+import History from "../History.vue";
+import { ApiError, FORMATS, STATUS, type Subscriptions, api, bytes, messageOf, remaining, session, time } from "../shared";
 import Tutorials from "./Tutorials.vue";
 import type { Tutorial } from "./markdown";
 
 interface Me {
   csrf: string; panel_name: string; timezone: string; password_min: number; username: string; display_name: string; status: string;
   used_bytes: number; quota_bytes: number | null; expires_at: string | null; next_reset_at: string | null; last_login_at: string | null;
-  port_count: number; line_count: number; note: string | null; subscriptions: { v2ray?: string; surge?: string };
+  port_count: number; line_count: number; note: string | null; subscriptions: Subscriptions;
   nodes: { id: number; kind: string; name: string; address: string; port: number; uuid: string; link: string }[]; tutorials: Tutorial[];
 }
 const BLOCKED: Record<string, string> = {
@@ -58,6 +59,7 @@ async function signIn() {
     busy.value = false;
   }
 }
+const history = (q: string) => api("GET", "/portal/history?" + q);
 async function signOut() {
   await api("POST", "/auth/logout").catch(() => {});
   me.value = null;
@@ -120,6 +122,11 @@ onMounted(load);
       <div class="card metric small"><span>最后登录</span><b>{{ time(me.last_login_at) }}</b></div>
     </section>
 
+    <section class="card spaced">
+      <div class="section-head"><h2>用量记录</h2><span class="hint">只有你自己能看到</span></div>
+      <History class="spaced" :get="history" ranking="各线路用量" start="7d" />
+    </section>
+
     <section v-if="me.status !== 'active'" class="card notice blocked spaced" role="alert">
       <h3>{{ STATUS[me.status] }}</h3><p>{{ BLOCKED[me.status] }}</p>
     </section>
@@ -141,8 +148,8 @@ onMounted(load);
       <section class="card">
         <div class="section-head"><h2>订阅链接</h2><span class="hint">链接等同于账号凭证，请勿转发</span></div>
         <div v-if="me.subscriptions.v2ray" class="links">
-          <div class="link-row"><b>VMess</b><input :value="me.subscriptions.v2ray" readonly aria-label="VMess 订阅链接"><CopyButton :text="me.subscriptions.v2ray" /></div>
-          <div class="link-row"><b>Surge</b><input :value="me.subscriptions.surge" readonly aria-label="Surge 订阅链接"><CopyButton :text="me.subscriptions.surge!" /></div>
+          <div v-for="[f, name] in FORMATS" :key="f" class="link-row"><b>{{ name }}</b><input :value="me.subscriptions[f]" readonly :aria-label="name + ' 订阅链接'"><CopyButton :text="me.subscriptions[f]!" /></div>
+          <p class="hint">v2rayN、v2rayNG、小火箭用 VMess；Clash、Mihomo、Stash 用 Clash；sing-box 需要 1.12 或更新的版本。</p>
         </div>
         <p v-else class="hint">管理员还没有填写面板公网地址，订阅链接暂时不可用。</p>
       </section>

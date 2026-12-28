@@ -125,6 +125,7 @@ class Node(IdMixin, Stamped, Base):
     port: Mapped[int]
     params: Mapped[dict[str, Any]] = mapped_column(default=dict)  # everything that depends on the protocol
     probe_port: Mapped[int | None]
+    test_url: Mapped[str | None]  # opened through the node to see whether it works; empty: the one of the settings
     deleted_at: Mapped[datetime | None]
 
 
@@ -152,6 +153,7 @@ class Pool(IdMixin, Stamped, Base):
     fallback_type: Mapped[str] = mapped_column(default="block")
     fallback_node_id: Mapped[int | None] = mapped_column(ForeignKey("nodes.id"))
     is_system: Mapped[bool] = mapped_column(default=False)  # auto-fast: always every enabled node
+    test_url: Mapped[str | None]  # also opened through each of its nodes, only to tell the administrator
 
 
 class PoolMember(Base):
@@ -353,6 +355,43 @@ class NodeStatus(Base):
     exit_ip: Mapped[str | None]
     exit_ms: Mapped[int | None]  # from the request to the answer, through the node
     exit_checked_at: Mapped[datetime | None]
+
+
+class NodeTest(IdMixin, Base):
+    """What came of opening the test address through a node (N-04). For display and messages, never for routing."""
+    __tablename__ = "node_tests"
+    __table_args__ = args(Index("ix_node_tests_node", "node_id", "id"))
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"))
+    pool_id: Mapped[int | None]  # empty: the ordinary address. No foreign key: pools go and come back with versions
+    at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    ok: Mapped[bool]
+    ms: Mapped[int | None]
+    problem: Mapped[str | None]
+    doubtful: Mapped[bool] = mapped_column(default=False)  # everything failed at once: probably not the node's fault
+
+
+# ---------- messages ----------
+class StoredSecret(Base):
+    """Secrets that must be readable again, encrypted with the master key."""
+    __tablename__ = "stored_secrets"
+    name: Mapped[str] = mapped_column(primary_key=True)
+    sealed: Mapped[bytes] = mapped_column(LargeBinary)
+    hint: Mapped[str]  # the last few characters
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Alert(Base):
+    """What the administrator was told or is to be told: see notify.py."""
+    __tablename__ = "alerts"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    kind: Mapped[str]
+    mark: Mapped[str]
+    text: Mapped[str]
+    back: Mapped[str | None]
+    due: Mapped[bool]
+    told: Mapped[bool]
+    sent_at: Mapped[datetime | None]
+    seen_at: Mapped[datetime]
 
 
 # ---------- applying, sessions, history ----------

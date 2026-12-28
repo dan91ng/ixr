@@ -1,12 +1,14 @@
 """Are the landing nodes there, and which address do they leave from (F-80 to F-84)? For display only: routing never looks here.
 
-One thread does everything: a TCP check of every node each minute, and the measurement through the nodes when asked for.
+One thread does everything: a TCP check of every node each minute, opening a test address through every node every few
+minutes (N-04), and the measurement through the nodes when asked for.
 """
 import hashlib
 import http.client
 import ipaddress
 import json
 import logging
+import os
 import queue
 import re
 import socket
@@ -23,11 +25,12 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from ixr.db.engine import Database
-from ixr.db.models import Job, Node, NodeStatus
+from ixr.db.models import Job, Node, NodeStatus, NodeTest, Pool, PoolMember
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.settings import store
 from ixr.xray.apply import Applier
+from ixr.xray.render import in_pool
 from ixr.xray.runtime import XrayError
 
 log = logging.getLogger("ixr.monitor")
@@ -43,6 +46,19 @@ class Target:
     port: int
     probe_port: int | None
     fingerprint: str
+
+
+@dataclass(frozen=True)
+class Test:
+    node: Target
+    pool: int | None  # whose address this is; None: the ordinary one
+    url: str
+
+
+def members(s: Session, p: Pool) -> list[Node]:
+    picked = set(s.scalars(select(PoolMember.node_id).where(PoolMember.pool_id == p.id)))
+    nodes = s.scalars(select(Node).where(Node.deleted_at.is_(None), Node.enabled).order_by(Node.id))
+    return [n for n in nodes if in_pool(p, n, picked)]
 
 
 def fingerprint(n: Node) -> str:
@@ -76,8 +92,11 @@ def _exactly(s: socket.socket, n: int) -> bytes:
     return data
 
 
-def through(probe_port: int, url: str, timeout: float = THROUGH_TIMEOUT) -> tuple[str, int]:
-    """Opens `url` through a node's probe entry. Returns the address the other side saw and the milliseconds it took."""
+def access(probe_port: int, url: str, timeout: float = THROUGH_TIMEOUT) -> tuple[int, bytes, int]:
+    """Opens `url` through a node's probe entry. Returns the status, the beginning of the answer and the milliseconds it took.
+
+    tcp://address:port is a DNS server: that it answers at all is enough, and counts as status 200.
+    """
     u = urlsplit(url)
     secure = u.scheme == "https"
     host, port = u.hostname or "", u.port or (443 if secure else 80)
@@ -93,6 +112,12 @@ def through(probe_port: int, url: str, timeout: float = THROUGH_TIMEOUT) -> tupl
             raise ConnectionError("refused")
         _exactly(s, {1: 4, 4: 16}.get(head[3]) or _exactly(s, 1)[0])
         _exactly(s, 2)
+        if u.scheme == "tcp":
+            query = os.urandom(2) + b"\1\0\0\1" + bytes(6) + b"\0\0\2\0\1"  # who is responsible for the root?
+            s.sendall(len(query).to_bytes(2) + query)
+            if _exactly(s, 4)[2:] != query[:2]:
+                raise ConnectionError("not a DNS server")
+            return 200, b"", max(1, round((time.perf_counter() - started) * 1000))
         if secure:
             s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
         with s:
@@ -101,10 +126,28 @@ def through(probe_port: int, url: str, timeout: float = THROUGH_TIMEOUT) -> tupl
             c.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""), headers={"Connection": "close"})
             r = c.getresponse()
             took = round((time.perf_counter() - started) * 1000)
-            body = r.read(200)
-    if r.status != 200:
-        raise ConnectionError(f"HTTP {r.status}")
-    return str(ipaddress.ip_address(body.decode("ascii", "replace").strip())), max(1, took)
+            return r.status, r.read(200), max(1, took)
+
+
+def through(probe_port: int, url: str, timeout: float = THROUGH_TIMEOUT) -> tuple[str, int]:
+    """The address the other side saw, for a `url` that answers with nothing else, and the milliseconds it took."""
+    status, body, took = access(probe_port, url, timeout)
+    if status != 200:
+        raise ConnectionError(f"HTTP {status}")
+    return str(ipaddress.ip_address(body.decode("ascii", "replace").strip())), took
+
+
+def attempt(probe_port: int, url: str) -> tuple[int | None, str | None]:
+    """(milliseconds, None) if it worked, or (None, why not)."""
+    try:
+        status, _, took = access(probe_port, url)
+        return (took, None) if status < 400 else (None, f"返回了错误 {status}")
+    except TimeoutError:
+        return None, "超时"
+    except ssl.SSLError:
+        return None, "证书或加密连接有问题"
+    except (OSError, ValueError, http.client.HTTPException):
+        return None, "连接失败"
 
 
 def memory(status: Path = Path("/proc/self/status")) -> tuple[int, int]:
@@ -169,6 +212,7 @@ class Monitor:
 
     def _loop(self) -> None:
         due = report = 0.0
+        due_test = time.monotonic() + 30  # Xray may still be starting
         while not self._stop:
             try:
                 if time.monotonic() >= report:  # so that the log shows whether it grows
@@ -180,10 +224,19 @@ class Monitor:
                     with self.db.read() as s:
                         due = time.monotonic() + store.get(s, "health.interval")
                     self.check()
+                if time.monotonic() >= due_test:
+                    due_test = time.monotonic() + 60
+                    with self.db.read() as s:
+                        wait = store.get(s, "health.test_interval")
+                    try:
+                        self.test()
+                        due_test = time.monotonic() + wait
+                    except (ApiError, XrayError) as e:  # changes are waiting to be applied, or Xray does not run
+                        log.debug("没有做可用性测试：%s", e)
             except Exception:
                 if not self._stop:
                     log.exception("检查节点时出错")
-            self._wake.wait(max(0.0, due - time.monotonic()))
+            self._wake.wait(max(0.0, min(due, due_test) - time.monotonic()))
             self._wake.clear()
 
     # ---------- checks ----------
@@ -235,18 +288,13 @@ class Monitor:
         """Through every node to the address that tells our own (F-83). Kept only if Xray ran the saved settings all along."""
         with self.db.read() as s:
             url, targets = store.get(s, "health.ip_check_url"), self._targets(s, only)
-        running = self.applier.running()
-        if running is None:
-            raise ApiError(409, "not_applied", "有修改还没有生效，或 Xray 没有运行，请先应用配置再测速")
 
         def one(t: Target) -> tuple[str | None, int | None]:
             try:
                 return through(t.probe_port or 0, url)
             except (OSError, ValueError, http.client.HTTPException):
                 return None, None
-        got = at_once(one, targets, THROUGH_AT_ONCE)
-        if self.applier.running() != running:
-            raise ApiError(409, "changed_meanwhile", "测速期间配置有变化，结果已丢弃，请重新测速")
+        got = self._through_all(one, targets)
         with self.db.write() as s:
             for t, st in self._rows(s, got).items():
                 (st.exit_ip, st.exit_ms), st.exit_checked_at = got[t], utcnow()
@@ -254,6 +302,45 @@ class Monitor:
         if not failed:
             return f"测速完成，{len(got)} 个节点都能正常访问"
         return f"测速完成，{len(got)} 个节点中有 {len(failed)} 个不通：" + "、".join(failed[:10])
+
+    def _through_all[T, R](self, work: Callable[[T], R], items: Iterable[T]) -> dict[T, R]:
+        running = self.applier.running()
+        if running is None:
+            raise ApiError(409, "not_applied", "有修改还没有生效，或 Xray 没有运行，请先应用配置再测速")
+        got = at_once(work, items, THROUGH_AT_ONCE)
+        if self.applier.running() != running:
+            raise ApiError(409, "changed_meanwhile", "测速期间配置有变化，结果已丢弃，请重新测速")
+        return got
+
+    def test(self, only: int | None = None) -> str:
+        """Opens the test address through every node, and those of pools through their members (N-04).
+
+        Returns what did not work, in words.
+        """
+        with self.db.read() as s:
+            url, targets = store.get(s, "health.test_url"), {t.id: t for t in self._targets(s, only)}
+            own = dict(s.execute(select(Node.id, Node.test_url).where(Node.id.in_(targets))).all())
+            tests = [Test(t, None, own[i] or url) for i, t in targets.items()]
+            for p in s.scalars(select(Pool).where(Pool.test_url.is_not(None)).order_by(Pool.id)):
+                tests += [Test(targets[n.id], p.id, p.test_url) for n in members(s, p) if n.id in targets]
+        got = self._through_all(lambda t: attempt(t.node.probe_port or 0, t.url), tests)
+        if self._stop:
+            return ""
+        together: dict[int | None, list[bool]] = {}
+        for t in tests:
+            together.setdefault(t.pool, []).append(got[t][0] is not None)
+        # When every node fails at the same moment, the nodes are probably not to blame.
+        doubtful = {p for p, oks in together.items() if len(oks) > 1 and not any(oks)}
+        now = utcnow()
+        with self.db.write() as s:
+            same = {t.id: t.fingerprint for t in self._targets(s)}
+            s.add_all(NodeTest(node_id=t.node.id, pool_id=t.pool, at=now, ok=got[t][0] is not None, ms=got[t][0],
+                               problem=got[t][1], doubtful=t.pool in doubtful)
+                      for t in tests if same.get(t.node.id) == t.node.fingerprint)
+        if None in doubtful:
+            return "所有节点都打不开测试地址，可能是测试地址或本机网络异常"
+        failed = [t.node.name for t in tests if t.pool is None and got[t][0] is None]
+        return "打不开测试地址：" + "、".join(failed[:10]) if failed else ""
 
     # ---------- on request ----------
     def request(self, actor: str, only: int | None = None) -> int:
@@ -285,6 +372,8 @@ class Monitor:
             try:
                 self.check(only)
                 end["message"] = self.measure(only)
+                if more := self.test(only):
+                    end["message"] += "；" + more
             except (ApiError, XrayError) as e:
                 end = {"state": "failed", "stage": "failed", "message": str(e)}
             except Exception:

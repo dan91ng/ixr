@@ -42,6 +42,7 @@ def test_logs_never_contain_secrets(capsys):
         logs.setup("info")
         token, uid = "ab" * 32, "11111111-2222-4333-8444-555555555555"
         logging.info("GET /subscription.php?token=%s&format=surge id=%s", token, uid)
+        logging.info("POST https://api.example.com/bot123456789:%s/sendMessage", "Ab_-" * 9)
         logging.info("share vmess://eyJhIjoxfQ== {'password': 'hunter2-long'}")
         try:
             raise RuntimeError(f"bad {uid} {token}")
@@ -51,7 +52,7 @@ def test_logs_never_contain_secrets(capsys):
     finally:
         root.handlers[:], root.level = old
     assert "format=surge" in err and "failed" in err
-    for s in (token, uid, "eyJhIjoxfQ", "hunter2"):
+    for s in (token, uid, "eyJhIjoxfQ", "hunter2", "Ab_-"):
         assert s not in err
 
 

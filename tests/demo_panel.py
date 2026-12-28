@@ -4,9 +4,11 @@ By hand: python tests/demo_panel.py <empty directory> <port> <first of 50 probe 
 """
 import json
 import logging
+import random
 import signal
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import uvicorn
@@ -14,9 +16,11 @@ from conftest import PASSWORD, TOML
 from ixr import config, logs, manage, passwords, secret
 from ixr.app import create_app
 from ixr.db import lifecycle
-from ixr.db.models import Admin, Line
+from ixr.db.models import Admin, Grant, Line, TrafficDaily, TrafficHourly
+from ixr.db.types import utcnow
 from ixr.manage import NodeIn, PortIn, UserIn
 from ixr.settings import store
+from ixr.traffic import day_start
 from lab import XRAY, Landing, XrayProcess, free_port, until
 from sqlalchemy import select
 
@@ -35,6 +39,23 @@ def nodes(d: Path) -> None:
         landing.close()
 
 
+def usage(s) -> None:
+    """Something for the charts to show: forty days, and the last two by the hour."""
+    rnd, zone, now = random.Random(1), store.get(s, "system.timezone"), utcnow()
+    buckets = [(TrafficDaily, day_start(now - timedelta(days=i), zone)) for i in range(40)]
+    buckets += [(TrafficHourly, now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=i)) for i in range(48)]
+    sums = {}
+    for g in s.scalars(select(Grant)):
+        node = s.get_one(Line, g.line_id).node_id if g.line_id else 1
+        for table, at in buckets:
+            down = rnd.randrange(2 ** 31) * (24 if table is TrafficDaily else 1)
+            for key in (("user", g.user_id), ("grant", g.id), ("port", g.port_id or 0), ("node", node)):
+                x = sums.setdefault((table, at, *key), [0, 0])
+                x[0] += down // rnd.randrange(3, 12)
+                x[1] += down
+    s.add_all(t(bucket=at, dimension=d, object_id=i, up=up, down=down) for (t, at, d, i), (up, down) in sums.items())
+
+
 def serve(d: Path, port: int, probe: int) -> None:
     f = d / "server.toml"
     f.write_text(TOML.format(d=d, host="127.0.0.1", port=port, proxies="[]", discover="false", api=f"127.0.0.1:{free_port()}"))
@@ -49,7 +70,8 @@ def serve(d: Path, port: int, probe: int) -> None:
     with db.write() as s:
         s.add(Admin(username="boss", password_hash=passwords.hash_password(PASSWORD)))
         store.put(s, {"entry.ixr_address": "127.0.0.1", "entry.ix_port": free_port(), "route.probe_interval": 10,
-                      "route.probe_url": "http://probe.example.com/generate_204", "security.subscription_per_minute": 600,
+                      "route.probe_url": "http://probe.example.com/generate_204", "health.test_url": "http://probe.example.com/204",
+                      "security.subscription_per_minute": 600,
                       "system.public_url": "https://panel.example.com"}, "demo")
         for name, x in zip(NODES, landing, strict=True):
             manage.set_line(s, manage.save_node(s, cfg, NodeIn(name=name, **x)).id, True, False)
@@ -58,6 +80,8 @@ def serve(d: Path, port: int, probe: int) -> None:
         for name in ("alice", "bobby"):
             manage.save_user(s, UserIn(username=name, password=PASSWORD, quota_bytes=50 * 2**30, port_ids=[p.id],
                                        line_ids=list(s.scalars(select(Line.id)))))
+        s.flush()
+        usage(s)
     db.close()
     # What the pages need to add one more node.
     (d / "spare.json").write_text(json.dumps(landing[0] | {"free": free_port()}))

@@ -1,0 +1,36 @@
+/* The usage chart, on both pages. */
+.history { --down: #257de0; --up: #f47230; --quiet: #64748b; }
+.history .ranges { display: flex; flex-wrap: wrap; gap: 6px; }
+.history .ranges button, .history .dates button { border: 1px solid #d7deeb; border-radius: 10px; padding: 8px 13px; background: #fff; color: #334155; font-weight: 800; font-size: 13px; }
+.history .ranges button.on, .history .dates button { background: #2563eb; border-color: #2563eb; color: #fff; }
+.history .dates { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; font-size: 13px; }
+.history .dates input { border: 1px solid #d8deea; border-radius: 10px; padding: 7px 9px; background: #fff; }
+.history .history-problem { background: #fee2e2; color: #991b1b; border-radius: 11px; padding: 10px 12px; font-weight: 700; }
+.history .sums { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin: 16px 0 6px; }
+.history .sums b { font-size: 26px; }
+.history .sums span, .history .none { color: var(--quiet); font-size: 13px; }
+.history h4 { margin: 18px 0 10px; font-size: 15px; }
+.chart-legend { display: flex; gap: 16px; font-size: 13px; color: #334155; margin-bottom: 4px; }
+.chart-legend i, .chart-tip i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
+.chart-legend i.down, .chart-tip i.down { background: var(--down); }
+.chart-legend i.up, .chart-tip i.up { background: var(--up); }
+.chart { position: relative; min-width: 0; overflow: hidden; }
+.chart svg { display: block; touch-action: pan-y; }
+.chart text { fill: var(--quiet); font-size: 12px; }
+.chart .grid-line { stroke: #e5eaf3; stroke-width: 1; shape-rendering: crispEdges; }
+.chart .band { fill: #0f172a; opacity: .06; }
+.chart path.down { fill: var(--down); }
+.chart path.up { fill: var(--up); }
+.chart-tip { position: absolute; top: 10px; display: grid; gap: 3px; padding: 9px 12px; border: 1px solid #e2e8f0; border-radius: 11px; background: #fff; box-shadow: 0 10px 26px #0f172a22; font-size: 13px; white-space: nowrap; pointer-events: none; }
+.chart-table { margin-top: 8px; font-size: 13px; }
+.chart-table summary { cursor: pointer; color: var(--quiet); font-weight: 700; padding: 6px 0; }
+.chart-table > div { max-height: 300px; overflow: auto; }
+.chart-table table { width: 100%; border-collapse: collapse; }
+.chart-table th, .chart-table td { padding: 7px 10px; border-bottom: 1px solid #e8edf5; text-align: left; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ranking { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; font-size: 14px; }
+.ranking li { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr) 90px; gap: 12px; align-items: center; }
+.ranking .who { overflow-wrap: anywhere; }
+.ranking .track { height: 10px; }
+.ranking .track i { display: block; height: 100%; background: var(--down); border-radius: 0 4px 4px 0; }
+.ranking b { text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 620px) { .ranking li { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; } .ranking .track { grid-row: 2; grid-column: 1 / -1; } }

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive } from "vue";
-import { GB } from "../shared";
+import { GB, type Subscriptions } from "../shared";
 import { app, change, openLines, useAction } from "./state";
 
 export interface UserDetail {
   id: number; username: string; display_name: string; enabled: boolean; status: string; quota_bytes: number | null; expires_local: string | null;
   reset_mode: string; reset_value: number | null; next_reset_at: string | null; port_ids: number[]; line_ids: number[]; note: string | null;
-  has_password: boolean; created_at: string; last_login_at: string | null; total_bytes: number; subscriptions: { v2ray?: string; surge?: string };
+  has_password: boolean; created_at: string; last_login_at: string | null; total_bytes: number; subscriptions: Subscriptions;
   grants: { id: number; kind: string; target: string; total_bytes: number; name?: string; link?: string }[];
 }
 const props = defineProps<{ user: UserDetail | null }>();

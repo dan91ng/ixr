@@ -1,5 +1,6 @@
 """/subscription.php: the address and the answers must stay as client programs know them (F-73)."""
 import base64
+import math
 import re
 import threading
 import time
@@ -10,7 +11,7 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ixr import vmess
+from ixr import clients, vmess
 from ixr.db.models import Grant, Line, Node, Port, User
 from ixr.db.types import utcnow
 from ixr.settings import store
@@ -18,6 +19,11 @@ from ixr.xray.render import user_status
 
 router = APIRouter()
 STATUS_TEXT = {"disabled": "已停用", "expired": "已到期", "quota_exhausted": "流量已用完", "active": "正常"}
+FORMATS = {"v2ray": "txt", "surge": "txt", "clash": "yaml", "sing-box": "json"}  # and how the file is called
+OTHER_NAMES = {"base64": "v2ray", "mihomo": "clash", "singbox": "sing-box"}
+# What the programs call themselves in "User-Agent". Several name others they are compatible with, so the order counts.
+PROGRAMS = (("clash", "clash"), ("mihomo", "clash"), ("stash", "clash"), ("sing-box", "sing-box"), ("singbox", "sing-box"),
+            ("surge", "surge"))
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,18 @@ def entries(s: Session, u: User) -> list[Entry]:
     return out
 
 
+def wanted(format: str, program: str) -> str | None:
+    """What was asked for; without that, what the program can read; if it is unknown, V2Ray's. None: there is no such format."""
+    if name := format.strip().lower():
+        name = OTHER_NAMES.get(name, name)
+        return name if name in FORMATS else None
+    return next((fmt for word, fmt in PROGRAMS if word in program.lower()), "v2ray")
+
+
+def urls(public_url: str | None, u: User) -> dict[str, str]:
+    return {f: url(public_url, u, f) for f in FORMATS} if public_url else {}
+
+
 def url(public_url: str, u: User, fmt: str) -> str:
     return f"{public_url}/subscription.php?token={u.sub_token}&format={fmt}"
 
@@ -86,7 +104,7 @@ def _text(status: int, message: str, headers: dict[str, str] | None = None) -> P
 
 
 @router.get("/subscription.php")
-def subscription(request: Request, token: str = "", format: str = "v2ray"):
+def subscription(request: Request, token: str = "", format: str = ""):
     token = token.strip().lower()
     with request.app.state.db.read() as s:
         if not request.app.state.sub_limit.allow(request.state.client_ip, store.get(s, "security.subscription_per_minute")):
@@ -99,14 +117,17 @@ def subscription(request: Request, token: str = "", format: str = "v2ray"):
         status = user_status(u, utcnow())
         if status != "active":
             return _text(403, f"账户当前不可用：{STATUS_TEXT[status]}\n")
-        fmt = {"base64": "v2ray"}.get(format.strip().lower(), format.strip().lower())
-        if fmt not in ("v2ray", "surge"):
+        fmt = wanted(format, request.headers.get("user-agent", ""))
+        if fmt is None:
             return _text(400, "不支持的订阅格式\n")
-        conf = store.get_many(s, ["system.public_url", "system.panel_name", "subscription.surge_interval"])
+        conf = store.get_many(s, ["system.public_url", "system.panel_name", "subscription.surge_interval", "route.probe_url",
+                                  "subscription.groups", "subscription.rules"])
         try:
             items = entries(s, u)
             if fmt == "surge" and not conf["system.public_url"]:
                 raise NotReady("还没有填写面板公网地址")
+            if fmt in ("clash", "sing-box") and not items:
+                raise NotReady("还没有分配节点")  # their groups must not be empty
         except NotReady as e:
             return _text(503, f"订阅暂时不可用：{e}\n")
 
@@ -117,7 +138,12 @@ def subscription(request: Request, token: str = "", format: str = "v2ray"):
         info.append(f"expire={int(u.expires_at.timestamp())}")
     title = base64.b64encode(f"{conf['system.panel_name']} - {u.display_name}".encode()).decode()
     headers = {"Subscription-Userinfo": "; ".join(info), "Profile-Title": f"base64:{title}",
-               "Content-Disposition": f'inline; filename="ixr-{fmt}.txt"'}
+               "Content-Disposition": f'inline; filename="ixr-{fmt}.{FORMATS[fmt]}"'}
+    if fmt in ("clash", "sing-box"):
+        headers["Profile-Update-Interval"] = str(math.ceil(conf["subscription.surge_interval"] / 3600))
+        template = clients.parse(conf["subscription.groups"], conf["subscription.rules"])
+        make = clients.clash if fmt == "clash" else clients.sing_box
+        return _text(200, make(items, template, conf["route.probe_url"]), headers)
     if fmt == "surge":
         head = f"#!MANAGED-CONFIG {url(conf['system.public_url'], u, 'surge')} " \
                f"interval={conf['subscription.surge_interval']} strict=false"

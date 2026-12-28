@@ -69,7 +69,8 @@ PROBE = 23200 + 50 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
 @pytest.fixture
 def panel(cfg, db, admin, tmp_path):
     with db.write() as s:  # plain http: the fake nodes' servers answer the latency probe themselves
-        store.put(s, {"route.probe_url": "http://probe.example.com/generate_204", "route.probe_interval": 10,
+        store.put(s, {"route.probe_url": "http://probe.example.com/generate_204", "health.test_url": "http://probe.example.com/204",
+                      "route.probe_interval": 10,
                       "entry.probe_port_first": PROBE, "entry.probe_port_last": PROBE + 49,
                       "security.subscription_per_minute": 600}, "test")
     cfg = cfg.model_copy(update={
@@ -224,6 +225,23 @@ def test_measuring_through_the_nodes(ready, landing):
     for n, st in nodes().items():
         assert (st["state"], st["resolved_ip"], st["exit_ip"]) == ("ok", "127.0.0.1", f"203.0.113.{n}")
         assert st["latency_ms"] >= 1 and st["exit_ms"] >= 1 and st["checked_at"] and st["exit_checked_at"]
+    tests = {n: ready("GET", f"/nodes/{i}/tests") for n, i in ready.nodes.items()}
+    assert all(t["tests"][0]["ok"] and t["tests"][0]["ms"] >= 1 and t["tests"][0]["pool"] is None for t in tests.values())
+    first = next(x for x in ready.overview["nodes"] if x["id"] == ready.nodes[1])["test"]
+    assert first["ok"] and first["rate"] == 100 and first["count"] >= 1
+    # The DN42 pool has an address of its own: a DNS server, asked through each of its nodes. Neither needs a restart.
+    pool = next(p for p in ready.overview["pools"] if p["name"] == "DN42")
+    assert ready("PUT", f"/pools/{pool['id']}", {"name": "DN42", "keyword": "节点 3"})["job"]
+    pid = ready.service.pid()
+    dn42 = {"name": "DN42", "keyword": "节点 3", "test_url": "tcp://11.22.8.3:53"}
+    assert ready("PUT", f"/pools/{pool['id']}", dn42)["applied"] == "none"
+    node1 = ready("GET", f"/nodes/{ready.nodes[1]}")
+    assert ready("PUT", f"/nodes/{ready.nodes[1]}", node1 | {"test_url": "http://other.example.com/"})["applied"] == "none"
+    assert ready.service.pid() == pid
+    ready("POST", "/probe", {})
+    got = ready("GET", f"/nodes/{ready.nodes[3]}/tests")["tests"][:2]
+    assert {(t["pool"], t["ok"]) for t in got} == {(None, True), ("DN42", True)}
+    assert ready("GET", f"/nodes/{ready.nodes[1]}/tests")["url"] == "http://other.example.com/"
     try:
         landing.procs[2].stop()
         assert "1 个不通：节点 2" in ready("POST", "/probe", {"node_id": ready.nodes[2]})["job"]["message"]
@@ -420,6 +438,12 @@ def test_subscription_formats(ready):
     assert r.headers["subscription-userinfo"] == "upload=0; download=0"
     assert base64.b64decode(r.headers["profile-title"].removeprefix("base64:")).decode() == "IXR - alice"
     assert ready.http.get(path["v2ray"].replace("format=v2ray", "format=base64")).text == ready.http.get(path["v2ray"]).text
+    assert set(path) == {"v2ray", "surge", "clash", "sing-box"}
+    boxes = [x for x in json.loads(ready.http.get(path["sing-box"]).text)["outbounds"] if x["type"] == "vmess"]
+    links = [read_link(x) for x in ready.links(ready.alice)]
+    assert [(x["tag"], x["server"], x["server_port"], x["uuid"]) for x in boxes] == [
+        (x["ps"], x["add"], int(x["port"]), x["id"]) for x in links]
+    assert ready.http.get(path["clash"]).text.count('"type": "vmess"') == 4
     ready("POST", f"/users/{ready.alice}/token")
     assert ready.http.get(path["v2ray"]).status_code == 404
 

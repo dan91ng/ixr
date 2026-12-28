@@ -17,7 +17,7 @@ from ixr.db.models import DnsServer, Grant, Line, Node, Pool, PoolMember, Port, 
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.settings import store
-from ixr.settings.registry import host
+from ixr.settings.registry import host, test_address
 from ixr.vmess import CIPHERS, NETWORKS
 from ixr.xray.render import in_pool, user_status
 
@@ -43,6 +43,7 @@ class NodeIn(_In):
     cert_sha256: str = ""
     enabled: bool = True
     probe_port: int | None = None
+    test_url: str | None = None  # left out: as it is; "": the one of the settings
 
 
 class PortIn(_In):
@@ -84,6 +85,13 @@ def _get(s: Session, model, i: int, label: str):
     if row is None or getattr(row, "deleted_at", None) is not None:
         raise ApiError(404, "not_found", f"{label}已不存在")
     return row
+
+
+def checked_test_url(typed: str) -> str | None:
+    try:
+        return test_address(typed) if typed.strip() else None
+    except ValueError as e:
+        raise bad("test_url", f"测试地址：{e}") from None
 
 
 # ---------- port numbers ----------
@@ -170,6 +178,7 @@ def save_node(s: Session, cfg: ServerConfig, d: NodeIn, node_id: int | None = No
     if not 1 <= d.port <= 65535:
         raise bad("port", "端口必须在 1 到 65535 之间")
     params = _node_params(d)
+    test_url = (n.test_url if n else None) if d.test_url is None else checked_test_url(d.test_url)
     taken = taken_ports(s, cfg, but_node=node_id)
     if d.probe_port is not None:
         check_port("probe_port", d.probe_port, taken, in_use_already=bool(n and n.enabled and n.probe_port == d.probe_port))
@@ -187,6 +196,7 @@ def save_node(s: Session, cfg: ServerConfig, d: NodeIn, node_id: int | None = No
         n = Node()
         s.add(n)
     n.name, n.address, n.port, n.params, n.enabled, n.probe_port = name, address, d.port, params, d.enabled, probe
+    n.test_url = test_url
     s.flush()
     return n
 

@@ -1,3 +1,4 @@
+import json
 import shutil
 import sqlite3
 import uuid
@@ -6,6 +7,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from ixr import revisions
 from ixr.db import lifecycle
 from ixr.db.engine import DatabaseError
 from ixr.db.models import (
@@ -20,6 +22,7 @@ from ixr.db.models import (
     Setting,
     User,
 )
+from ixr.seed.initial import INITIAL_SETTINGS
 from ixr.settings import store
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -108,8 +111,8 @@ def test_migrations_match_models(db):
 def _next_version(tmp_path, body):
     d = tmp_path / "migrations"
     shutil.copytree(lifecycle.MIGRATIONS, d, ignore=shutil.ignore_patterns("__pycache__"))
-    (d / "versions/0005_next.py").write_text(
-        "import sqlalchemy as sa\nfrom alembic import op\nrevision='0005'\ndown_revision='0004'\n"
+    (d / "versions/0006_next.py").write_text(
+        "import sqlalchemy as sa\nfrom alembic import op\nrevision='0006'\ndown_revision='0005'\n"
         "def upgrade():\n" + body)
     return d
 
@@ -126,8 +129,8 @@ def test_upgrade_keeps_user_values(cfg, db, tmp_path):
 """)
     with pytest.raises(DatabaseError, match="ixr upgrade"):
         lifecycle.open_database(cfg, d)
-    assert lifecycle.upgrade(cfg, d) == ("0004", "0005")
-    assert lifecycle.upgrade(cfg, d) == ("0005", "0005")
+    assert lifecycle.upgrade(cfg, d) == ("0005", "0006")
+    assert lifecycle.upgrade(cfg, d) == ("0006", "0006")
     db2 = lifecycle.open_database(cfg, d)
     with db2.read() as s:
         assert store.get(s, "health.interval") == 120
@@ -136,6 +139,38 @@ def test_upgrade_keeps_user_values(cfg, db, tmp_path):
     db2.close()
     with pytest.raises(DatabaseError, match="比程序新"):
         lifecycle.upgrade(cfg)
+
+
+def test_upgrade_from_1_0(cfg, db):
+    """0005 on a database of version 1.0: the settings, the address for DN42, and the saved versions."""
+    with db.write() as s:
+        s.add(node())
+        s.flush()
+        assert revisions.record(s, "test", "x")
+    db.close()
+    con = sqlite3.connect(cfg.db_path)
+    for t in ("node_tests", "stored_secrets", "alerts"):
+        con.execute(f"DROP TABLE {t}")
+    for t in ("nodes", "pools"):
+        con.execute(f"ALTER TABLE {t} DROP COLUMN test_url")
+    con.execute("DELETE FROM settings WHERE key LIKE 'notify.%' OR key IN ('health.test_url', 'health.test_interval', "
+                "'stats.test_days', 'subscription.groups', 'subscription.rules')")
+    for i, snapshot in con.execute("SELECT id, snapshot FROM config_revisions").fetchall():
+        snapshot = json.loads(snapshot)
+        for row in snapshot["tables"]["nodes"] + snapshot["tables"]["pools"]:
+            del row["test_url"]
+        con.execute("UPDATE config_revisions SET snapshot = ? WHERE id = ?", (json.dumps(snapshot), i))
+    con.execute("UPDATE alembic_version SET version_num = '0004'")
+    con.commit()
+    con.close()
+    assert lifecycle.upgrade(cfg) == ("0004", "0005")
+    db2 = lifecycle.open_database(cfg)
+    with db2.write() as s:
+        assert store.get_all(s) == INITIAL_SETTINGS
+        pools = dict(s.execute(select(Pool.name, Pool.test_url)).all())
+        assert pools == {"auto-fast": None, "DN42": "tcp://172.20.0.53:53"}
+        assert revisions.record(s, "test", "nothing changed") is None and s.scalar(select(Node.test_url)) is None
+    db2.close()
 
 
 def test_failed_upgrade_changes_nothing(cfg, tmp_path):

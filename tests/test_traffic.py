@@ -253,6 +253,7 @@ def test_next_reset(mode, value, now, want):
 
 def test_reset_happens_once_however_much_was_missed(db):
     with db.write() as s:
+        resets = select(func.count()).select_from(AuditLog).where(AuditLog.action == "quota_auto_reset")
         u = manage.save_user(s, manage.UserIn(username="alice", quota_bytes=10, reset_mode="every_n_days", reset_value=7))
         off = manage.save_user(s, manage.UserIn(username="bob", enabled=False, reset_mode="weekly", reset_value=1))
         old = manage.save_user(s, manage.UserIn(username="carl", expires_at="2001-01-01T00:00", reset_mode="weekly",
@@ -263,6 +264,7 @@ def test_reset_happens_once_however_much_was_missed(db):
         first = u.next_reset_at
         quota.run_resets(s, first - timedelta(seconds=1))
         assert (u.status, u.period_up) == ("quota_exhausted", 50)
+        before = s.scalar(resets)  # depending on the day of the week the others were due already
         late = first + timedelta(days=23)
         quota.run_resets(s, late)
         assert (u.status, u.period_up, u.next_reset_at) == ("active", 0, first + timedelta(days=28))  # still the same rhythm
@@ -271,7 +273,7 @@ def test_reset_happens_once_however_much_was_missed(db):
         quota.run_resets(s, late)
         s.flush()
         assert u.period_up == 3
-        assert s.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == "quota_auto_reset")) == 3
+        assert s.scalar(resets) == before + 3
 
 
 def test_time_zone_moves_the_next_reset(cfg, db):

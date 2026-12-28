@@ -1,8 +1,10 @@
 """/api/portal: what a user sees after signing in (F-70 to F-72)."""
+from datetime import date
+
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import func, select
 
-from ixr import audit, auth, manage, subscription
+from ixr import audit, auth, history, manage, subscription
 from ixr.auth import PasswordIn
 from ixr.db.models import Grant, Tutorial, TutorialImage, User
 from ixr.db.types import utcnow
@@ -35,12 +37,17 @@ def me(request: Request):
                                 "uuid": e.uuid, "link": e.link} for e in subscription.entries(s, u)]
         except subscription.NotReady:
             answer["note"] = "管理员还没有完成连接设置，节点暂时不可用。"
-        if conf["system.public_url"]:
-            answer["subscriptions"] = {f: subscription.url(conf["system.public_url"], u, f) for f in ("v2ray", "surge")}
+        answer["subscriptions"] = subscription.urls(conf["system.public_url"], u)
         shown = s.scalars(select(Tutorial).where(Tutorial.enabled).order_by(Tutorial.sort_order, Tutorial.id))
         answer["tutorials"] = [{"id": t.id, "title": t.title, "platform": t.platform, "body": t.body, "downloads": t.downloads}
                                for t in shown]
         return answer
+
+
+@router.get("/history")
+def own_history(request: Request, range: str = "7d", since: date | None = None, until: date | None = None):
+    """Only what this user has used (N-01)."""
+    return history.look(request, "user", request.state.person.id, range, since, until)
 
 
 class ProfileIn(PasswordIn):

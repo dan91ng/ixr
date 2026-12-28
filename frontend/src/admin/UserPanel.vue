@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import CopyButton from "../CopyButton.vue";
-import { STATUS, bytes, time } from "../shared";
+import { FORMATS, STATUS, bytes, time } from "../shared";
 import UserForm, { type UserDetail } from "./UserForm.vue";
 import { call, change, sure, useAction } from "./state";
 
@@ -51,8 +51,7 @@ onMounted(load);
       <div class="divider"></div>
       <div v-if="user.note" class="note">{{ user.note }}（<a href="#/settings">去设置</a>）</div>
       <div v-if="user.subscriptions.v2ray" class="links">
-        <div class="link-row"><b>VMess</b><input :value="user.subscriptions.v2ray" readonly aria-label="VMess 订阅链接"><CopyButton :text="user.subscriptions.v2ray" /></div>
-        <div class="link-row"><b>Surge</b><input :value="user.subscriptions.surge" readonly aria-label="Surge 订阅链接"><CopyButton :text="user.subscriptions.surge!" /></div>
+        <div v-for="[f, name] in FORMATS" :key="f" class="link-row"><b>{{ name }}</b><input :value="user.subscriptions[f]" readonly :aria-label="name + ' 订阅链接'"><CopyButton :text="user.subscriptions[f]!" /></div>
       </div>
       <details v-if="user.grants.length">
         <summary>单个节点链接（{{ user.grants.length }}）</summary>

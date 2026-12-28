@@ -6,12 +6,13 @@ export interface Me { username: string; csrf: string; version: string; panel_nam
 export interface Node {
   id: number; name: string; enabled: boolean; address: string; port: number; network: string; tls: boolean; probe_port: number | null;
   line_id: number | null; line_name: string | null; line_order: number; grants: number; traffic: number; status: Status | null;
+  test: { ok: boolean; ms: number | null; at: string; count: number; rate: number | null } | null;
 }
 export interface Status {
   state: "unknown" | "ok" | "watching" | "offline"; state_since: string | null; latency_ms: number | null; checked_at: string | null;
   resolved_ip: string | null; exit_ip: string | null; exit_ms: number | null; exit_checked_at: string | null;
 }
-export interface Pool { id: number; name: string; keyword: string; is_system: boolean; member_ids: number[]; fallback_node_id: number | null }
+export interface Pool { id: number; name: string; keyword: string; is_system: boolean; member_ids: number[]; fallback_node_id: number | null; test_url: string | null }
 export interface Rule {
   id: number; port_id: number | null; name: string; enabled: boolean; match_all: boolean; domains: string[]; ips: string[];
   outlet_type: string; outlet_id: number | null; outlet_ip: string | null;
@@ -20,7 +21,7 @@ export interface Dns { id: number; address: string; domains: string[]; skip_fall
 export interface Port { id: number; port: number; alias: string; enabled: boolean; outlet_type: string; outlet_id: number | null; grants: number; traffic: number; sniffing: boolean; sniff_route_only: boolean }
 export interface Setting {
   key: string; group: string; label: string; help: string; optional: boolean; value: any;
-  kind: "text" | "number" | "switch" | "choice" | "list" | "numbers"; min?: number; max?: number; options?: string[];
+  kind: "text" | "number" | "switch" | "choice" | "list" | "numbers" | "lines"; min?: number; max?: number; options?: string[];
 }
 export interface Overview {
   problem: string | null; waiting: number; job: number | null; nodes: Node[]; ports: Port[]; pools: Pool[]; rules: Rule[]; dns: Dns[]; local_ips: string[];
@@ -195,6 +196,7 @@ export function outletProblem(o: Outlet): string {
 // Settings as they are typed in, and back.
 export const shown = (s: Setting) => (Array.isArray(s.value) ? s.value.join("\n") : s.value ?? "");
 export function typed(s: Setting, v: any) {
+  if (s.kind === "lines") return String(v).split("\n").map((x) => x.trim()).filter(Boolean);
   if (s.kind !== "list" && s.kind !== "numbers") return v === "" ? null : v;
   const items = String(v).split(/[\s,，]+/).filter(Boolean);
   return s.kind === "numbers" ? items.map((x) => (/^\d+$/.test(x) ? Number(x) : x)) : items;

@@ -36,7 +36,8 @@ def test_memory_stays_level(tmp_path):
             sign_in(c, "boss")
             user = c.get("/api/admin/users").json()["users"][0]["id"]
             detail = c.get(f"/api/admin/users/{user}").json()
-            links = [detail["subscriptions"][f].removeprefix("https://panel.example.com") for f in ("v2ray", "surge")]
+            links = [detail["subscriptions"][f].removeprefix("https://panel.example.com") 
+                     for f in ("v2ray", "surge", "clash", "sing-box")]
             grant = detail["grants"][0]["id"]
 
             def one_round(n):

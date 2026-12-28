@@ -6,6 +6,7 @@ import sys
 _MASKS = [
     (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<uuid>"),
     (re.compile(r"vmess://\S+", re.I), "vmess://<hidden>"),
+    (re.compile(r"\b(?:bot)?[0-9]{5,20}:[A-Za-z0-9_-]{20,}"), "<bot>"),
     (re.compile(r"\b[0-9a-f]{64}\b", re.I), "<token>"),
     (re.compile(r"""((?:token|password|passwd|secret|csrf)["']?\s*[=:]\s*["']?)[^\s"'&,;)}]+""", re.I), r"\1<hidden>"),
 ]

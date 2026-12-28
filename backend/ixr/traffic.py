@@ -14,7 +14,17 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
-from ixr.db.models import AuditLog, CounterPending, Grant, LoginSession, TrafficCounter, TrafficDaily, TrafficHourly, User
+from ixr.db.models import (
+    AuditLog,
+    CounterPending,
+    Grant,
+    LoginSession,
+    NodeTest,
+    TrafficCounter,
+    TrafficDaily,
+    TrafficHourly,
+    User,
+)
 from ixr.db.types import UTC
 from ixr.settings import store
 
@@ -150,8 +160,9 @@ def settle(s: Session, sample: Sample, now: datetime) -> None:
 
 def clean_up(s: Session, now: datetime) -> None:
     """Rows older than the settings allow."""
-    conf = store.get_many(s, ["stats.hourly_days", "stats.daily_days", "stats.audit_days"])
+    conf = store.get_many(s, ["stats.hourly_days", "stats.daily_days", "stats.audit_days", "stats.test_days"])
     s.execute(delete(TrafficHourly).where(TrafficHourly.bucket < now - timedelta(days=conf["stats.hourly_days"])))
     s.execute(delete(TrafficDaily).where(TrafficDaily.bucket < now - timedelta(days=conf["stats.daily_days"])))
     s.execute(delete(AuditLog).where(AuditLog.at < now - timedelta(days=conf["stats.audit_days"])))
+    s.execute(delete(NodeTest).where(NodeTest.at < now - timedelta(days=conf["stats.test_days"])))
     s.execute(delete(LoginSession).where(LoginSession.expires_at <= now))

@@ -27,6 +27,7 @@ from ixr.db.models import (
     DnsServer,
     LoginSession,
     Pool,
+    StoredSecret,
     Tutorial,
     TutorialImage,
 )
@@ -408,6 +409,8 @@ def test_restoring(cfg, db, admin, backups, tmp_path):
         totp.switch_on(s, secret.load(cfg.storage.secret_key_file), a, totp.new_key(), 1)
         s.add(LoginSession(admin_id=a.id, token_hash="t", password_version=1, csrf_token="c", ip="x",
                            expires_at=utcnow() + timedelta(hours=1)))
+        s.add(StoredSecret(name="telegram", hint="wxyz",
+                           sealed=secret.seal(secret.load(cfg.storage.secret_key_file), b"telegram", b"1:x")))
     name = str(cfg.storage.backup_dir / backups.create(audit.SYSTEM).filename)
     with db.write() as s:
         manage.save_user(s, UserIn(username="late"))
@@ -415,9 +418,10 @@ def test_restoring(cfg, db, admin, backups, tmp_path):
     assert r.returncode == 1 and "密码不正确" in r.stderr and "Traceback" not in r.stderr
     assert command(cfg, "restore-commit").returncode == 1
     r = command(cfg, "restore-prepare", name, input=BACKUP_PASSWORD + "\n")  # while the panel is running
-    assert r.returncode == 0 and "备份时间" in r.stdout and "两步验证" not in r.stdout, r.stderr
+    assert r.returncode == 0 and "备份时间" in r.stdout and "两步验证" not in r.stdout and "Telegram" not in r.stdout, r.stderr
 
-    numbers = "SELECT totp_enabled FROM admins", f"SELECT count(*) FROM {LoginSession.__tablename__}"
+    numbers = "SELECT totp_enabled FROM admins", f"SELECT count(*) FROM {LoginSession.__tablename__}", \
+        "SELECT count(*) FROM stored_secrets"
 
     def content():
         c = sqlite3.connect(cfg.db_path)
@@ -430,7 +434,7 @@ def test_restoring(cfg, db, admin, backups, tmp_path):
     db.close()
     r = command(cfg, "restore-commit")
     assert r.returncode == 0, r.stderr
-    assert content() == (["alice"], 1, 0)
+    assert content() == (["alice"], 1, 0, 1)
     saved = sqlite3.connect(r.stdout.strip())
     assert saved.execute("SELECT count(*) FROM users WHERE username = 'late'").fetchone()[0] == 1
     saved.close()
@@ -442,10 +446,10 @@ def test_restoring(cfg, db, admin, backups, tmp_path):
     secret.create(cfg.storage.secret_key_file)
     cfg.db_path.write_bytes(b"broken" * 1000)
     r = command(cfg, "restore-prepare", name, input=BACKUP_PASSWORD + "\n")
-    assert r.returncode == 0 and "两步验证是在另一台服务器上设置的" in r.stdout, r.stderr
+    assert r.returncode == 0 and "两步验证是在另一台服务器上设置的" in r.stdout and "Telegram" in r.stdout, r.stderr
     r = command(cfg, "restore-commit")
     assert r.returncode == 0 and "damaged-" in r.stdout, r.stderr
-    assert content() == (["alice"], 0, 0)
+    assert content() == (["alice"], 0, 0, 0)
     with TestClient(create_app(cfg), client=LOCAL) as c:
         assert login(c) == (200, None)
 

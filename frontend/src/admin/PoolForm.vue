@@ -7,7 +7,7 @@ const emit = defineEmits<{ added: [] }>();
 const { busy, problem, run } = useAction();
 const p = props.pool;
 const id = `pool-${p?.id ?? "new"}`;
-const f = reactive({ name: p?.name ?? "", keyword: p?.keyword ?? "", member_ids: [...(p?.member_ids ?? [])], fallback_node_id: p?.fallback_node_id ?? null });
+const f = reactive({ name: p?.name ?? "", keyword: p?.keyword ?? "", member_ids: [...(p?.member_ids ?? [])], fallback_node_id: p?.fallback_node_id ?? null, test_url: p?.test_url ?? "" });
 
 const nodes = computed(() => app.data!.nodes);
 const byKeyword = (n: Node) => inPool(n, { keyword: f.keyword, is_system: false, member_ids: [] });
@@ -52,6 +52,7 @@ const remove = () => run(async () => {
     <div class="field top-space"><label :for="id + 'f'">全部节点都不通时</label><select :id="id + 'f'" v-model="f.fallback_node_id">
       <option :value="null">阻断</option><option v-for="n in nodes" :key="n.id" :value="n.id">仍然走 {{ n.name }}</option>
     </select></div>
+    <div v-if="!p?.is_system" class="field"><label :for="id + 't'">内部检测地址</label><input :id="id + 't'" v-model="f.test_url" maxlength="500" placeholder="可以留空"><span class="hint">定时经过池里每个节点打开它，打不开时提醒你，不影响选路。可以填网址，或 tcp://IP:53（DNS 服务器）</span></div>
     <div v-if="!members.length" class="note">池里没有节点，匹配的流量会被阻断</div>
     <div v-if="problem" class="problem" role="alert">{{ problem }}</div>
     <div class="actions"><button class="btn" :class="{ green: !p }" :disabled="busy">{{ busy ? "正在保存…" : p ? "保存这个自动池" : "添加自动池" }}</button>

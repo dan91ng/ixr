@@ -8,6 +8,7 @@ import Backups from "./Backups.vue";
 import Dashboard from "./Dashboard.vue";
 import DnsServers from "./DnsServers.vue";
 import Modal from "./Modal.vue";
+import Notify from "./Notify.vue";
 import Outlets from "./Outlets.vue";
 import Pools from "./Pools.vue";
 import Ports from "./Ports.vue";
@@ -21,12 +22,13 @@ import { app, applyNow, load, useAction } from "./state";
 const PAGES: Record<string, Component> = {
   dashboard: Dashboard, usage: Usage, outlets: Outlets, ports: Ports, pools: Pools, "add-port": AddPort, users: Users,
   settings: Settings, versions: Revisions, account: Account, dns: DnsServers, audit: Audit, backups: Backups, tutorials: Tutorials,
+  notify: Notify,
 };
 const MENU: [string, [string, string][]][] = [
   ["运行概览", [["dashboard", "线路总览"], ["usage", "流量统计"]]],
   ["线路配置", [["outlets", "统一出口管理"], ["ports", "IXR 端口路由"], ["pools", "IXR 自动出口池"], ["add-port", "新增 IXR 端口"], ["dns", "DNS 服务器"]]],
   ["用户管理", [["users", "用户与配额"], ["tutorials", "使用教程"]]],
-  ["系统", [["settings", "系统设置"], ["versions", "配置版本"], ["audit", "操作记录"], ["backups", "备份"]]],
+  ["系统", [["settings", "系统设置"], ["versions", "配置版本"], ["audit", "操作记录"], ["backups", "备份"], ["notify", "通知"]]],
 ];
 
 const route = ref("dashboard");

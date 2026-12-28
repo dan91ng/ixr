@@ -3,6 +3,7 @@ import { computed, reactive, ref } from "vue";
 import { copy, duration, time } from "../shared";
 import Lines from "./Lines.vue";
 import NodeForm from "./NodeForm.vue";
+import NodeTests from "./NodeTests.vue";
 import SettingField from "./SettingField.vue";
 import { type Node, STATE, app, call, change, inPool, measure, ms, say, setting, stateOf, useAction, useFreshState } from "./state";
 
@@ -12,6 +13,8 @@ const line = ref(true);
 const form = ref<{ node: Record<string, any>; id: number | null; notes: string[] } | null>(null);
 const { busy, problem, run } = useAction();
 const row = useAction();
+const history = ref<number | null>(null); // whose test results are open
+const opened = computed(() => d.value.nodes.find((n) => n.id === history.value));
 
 useFreshState();
 const probing = useAction();
@@ -66,7 +69,8 @@ const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
           <tr v-for="n in d.nodes" :key="n.id">
             <td><div class="user-identity"><button type="button" class="link" @click="edit(n)">{{ n.name }}</button><span class="wrap">{{ uses(n) || "未被使用" }}</span></div></td>
             <td><div class="user-identity"><b>{{ n.address }}:{{ n.port }}</b><span>vmess · {{ n.network }}{{ n.tls ? " + TLS" : "" }} · 探测端口 {{ n.probe_port ?? "—" }}</span><span v-if="n.status?.resolved_ip && n.status.resolved_ip !== n.address">解析为 {{ n.status.resolved_ip }}</span></div></td>
-            <td><div class="user-identity"><div><span class="status-badge" :class="stateOf(n)">{{ STATE[stateOf(n)] }}</span></div><span>TCP {{ ms(n.status?.latency_ms) }}</span></div></td>
+            <td><div class="user-identity"><div><span class="status-badge" :class="stateOf(n)">{{ STATE[stateOf(n)] }}</span></div><span>TCP {{ ms(n.status?.latency_ms) }}</span>
+              <button type="button" class="link small" :class="{ bad: n.test && !n.test.ok }" :aria-label="n.name + ' 的可用性记录'" :title="n.test ? `最近一次测试 ${time(n.test.at)}` : ''" @click="history = n.id">{{ !n.test ? "可用性记录" : !n.test.ok ? "打不开测试地址" : n.test.rate == null ? "可用" : `可用 ${n.test.rate.toFixed(n.test.rate === 100 ? 0 : 1)}%` }}</button></div></td>
             <td>
               <div v-if="n.status?.exit_checked_at" class="user-identity">
                 <b>{{ n.status.exit_ip ?? "获取超时或不通" }}</b>
@@ -92,7 +96,7 @@ const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
         </tbody>
       </table>
     </div>
-    <p class="hint pad">“不一致”表示访问外网时用的 IP 和落地地址解析出的 IP 不同，中转或多 IP 的机器属于正常情况。</p>
+    <p class="hint pad">“不一致”表示访问外网时用的 IP 和落地地址解析出的 IP 不同，中转或多 IP 的机器属于正常情况。“可用”是最近 24 小时经过节点打开测试地址的成功率，点开看记录，只用于显示和通知，不影响选路。</p>
   </div>
   <Lines />
   <div class="card">
@@ -101,4 +105,5 @@ const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
     <p class="hint">修改监听端口后，请同步调整防火墙和前置转发。</p>
   </div>
   <NodeForm v-if="form" :node="form.node" :id="form.id" :notes="form.notes" :line="line && !!setting('entry.ix_port')" @close="form = null" />
+  <NodeTests v-if="opened" :key="opened.id" :node="opened" @close="history = null" />
 </template>

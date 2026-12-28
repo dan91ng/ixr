@@ -37,7 +37,7 @@ from ixr.audit import Actor
 from ixr.config import ServerConfig
 from ixr.db import lifecycle
 from ixr.db.engine import Database, DatabaseError, make_engine
-from ixr.db.models import Admin, Backup, BackupKey, LoginSession
+from ixr.db.models import Admin, Backup, BackupKey, LoginSession, StoredSecret
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.settings import store
@@ -379,6 +379,10 @@ def prepare_restore(cfg: ServerConfig, file: Path, password: str) -> list[str]:
                     if not totp.readable(master, admin):
                         totp.switch_off(s, admin)
                         notes.append(f"管理员 {admin.username} 的两步验证是在另一台服务器上设置的，已关闭，登录后请重新设置")
+                for x in s.scalars(select(StoredSecret)):
+                    if secret.unseal(master, x.name.encode(), x.sealed) is None:
+                        s.delete(x)
+                        notes.append("Telegram 机器人令牌是在另一台服务器上保存的，已移除，登录后请在“通知”里重新填写")
                 audit.record(s, Actor("system", "服务器命令"), "backup_restored", made_at=head.get("created_at"))
         finally:
             engine.dispose()

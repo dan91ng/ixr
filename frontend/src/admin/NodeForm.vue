@@ -9,7 +9,7 @@ const { busy, problem, run } = useAction();
 
 const f = reactive({
   name: "", address: "", port: 443 as number | "", id: "", security: "auto", network: "tcp", header_type: "none", host: "", path: "", tls: false, sni: "",
-  fingerprint: "", cert_sha256: "", enabled: true, probe_port: null as number | "" | null, ...props.node, alpn: (props.node.alpn ?? []).join(","),
+  fingerprint: "", cert_sha256: "", enabled: true, test_url: "", probe_port: null as number | "" | null, ...props.node, alpn: (props.node.alpn ?? []).join(","),
 });
 const notes = ref(props.notes);
 const link = ref("");
@@ -57,6 +57,7 @@ async function save() {
         <div class="field"><label for="n3">端口</label><input id="n3" v-model.number="f.port" type="number" min="1" max="65535" required></div>
         <div class="field"><label for="n10">本机探测端口</label><input id="n10" v-model.number="f.probe_port" type="number" min="1" max="65535" placeholder="留空自动分配"></div>
         <div class="field span"><label for="n4">落地 UUID</label><input id="n4" v-model="f.id" required autocomplete="off"></div>
+        <div class="field span"><label for="n15">可用性测试地址</label><input id="n15" v-model="f.test_url" maxlength="500" placeholder="留空则使用系统设置里的地址"></div>
       </div>
       <h4>VMess 与传输配置</h4>
       <div class="grid four">

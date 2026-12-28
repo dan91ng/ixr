@@ -1,4 +1,5 @@
-"""Initial data, written once when the database is created (R-4, spec 5.5). Never read again afterwards.
+"""Initial data, written once when the database is created (R-4, spec 5.5). Never read again afterwards, except by the
+migration that adds a setting to databases made before.
 
 This is the only place in the program that may contain business values.
 """
@@ -10,6 +11,7 @@ from ixr.db.models import DnsServer, Pool, Rule, Setting, Tutorial, TutorialImag
 from ixr.settings.registry import SETTINGS, check_together
 
 DN42_NETWORKS = ["172.20.0.0/14", "fd00::/8"]
+DN42_DNS = "tcp://172.20.0.53:53"
 
 INITIAL_SETTINGS = {
     "system.panel_name": "IXR",
@@ -31,16 +33,24 @@ INITIAL_SETTINGS = {
     "subscription.port_name": "{username} | IXR | {alias}",
     "subscription.line_name": "{username} | IX | {line}",
     "subscription.surge_interval": 86400,
+    "subscription.groups": ["节点选择 = select, 自动选择, {nodes}", "自动选择 = url-test, {nodes}"],
+    "subscription.rules": [
+        "DOMAIN-SUFFIX,dn42,节点选择",
+        *(f"{'IP-CIDR6' if ':' in n else 'IP-CIDR'},{n},节点选择,no-resolve" for n in DN42_NETWORKS),
+        "GEOIP,LAN,DIRECT,no-resolve", "GEOIP,CN,DIRECT", "MATCH,节点选择"],
     "health.interval": 60,
     "health.timeout": 2,
     "health.concurrency": 8,
     "health.fail_threshold": 3,
     "health.recover_threshold": 2,
+    "health.test_url": "https://www.gstatic.com/generate_204",
+    "health.test_interval": 600,
     "health.ip_check_url": "http://api.ipify.org",
     "health.ip_cache_seconds": 300,
     "stats.interval": 60,
     "stats.hourly_days": 90,
     "stats.daily_days": 730,
+    "stats.test_days": 7,
     "stats.job_days": 30,
     "stats.audit_days": 365,
     "security.password_min": 8,
@@ -55,6 +65,18 @@ INITIAL_SETTINGS = {
     "backup.hour": 4,
     "backup.keep": 14,
     "ui.page_size": 50,
+    "notify.telegram_chat": None,
+    "notify.telegram_api": "https://api.telegram.org",
+    "notify.nodes": True,
+    "notify.apply": True,
+    "notify.xray": True,
+    "notify.expiry": True,
+    "notify.quota": True,
+    "notify.backup": True,
+    "notify.login": True,
+    "notify.expiry_days": 3,
+    "notify.quota_percent": 80,
+    "notify.cooldown": 30,
 }
 
 V2RAYN = """适合电脑用户：下载客户端后，复制订阅链接，导入并更新订阅，选择节点后开启系统代理即可。
@@ -121,14 +143,14 @@ def fill(s: Session, overrides: dict | None = None) -> None:
     s.add_all(Setting(key=k, value=v, updated_by="system") for k, v in values.items())
 
     fast = Pool(name="auto-fast", is_system=True)
-    dn42 = Pool(name="DN42", keyword="DN42")
+    dn42 = Pool(name="DN42", keyword="DN42", test_url=DN42_DNS)
     s.add_all([fast, dn42])
     s.flush()
     s.add_all([
         # Two rules, because domains and addresses inside one rule must both match.
         Rule(sort_order=10, name="DN42 域名", domains=["domain:dn42"], outlet_type="pool", outlet_pool_id=dn42.id),
         Rule(sort_order=20, name="DN42 网段", ips=DN42_NETWORKS, outlet_type="pool", outlet_pool_id=dn42.id),
-        DnsServer(sort_order=10, address="tcp://172.20.0.53:53", domains=["domain:dn42"], skip_fallback=True,
+        DnsServer(sort_order=10, address=DN42_DNS, domains=["domain:dn42"], skip_fallback=True,
                   outlet_type="pool", outlet_pool_id=dn42.id),
         DnsServer(sort_order=20, address="https://1.1.1.1/dns-query", outlet_type="pool", outlet_pool_id=fast.id),
         DnsServer(sort_order=30, address="https://8.8.8.8/dns-query", outlet_type="pool", outlet_pool_id=fast.id),

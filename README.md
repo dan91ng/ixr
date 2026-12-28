@@ -1,4 +1,4 @@
-# IXR 1.0
+# IXR 1.1
 
 单机 Xray 中转面板。需求见 `docs/spec.md`，自行决定的事项见 `docs/decisions.md`，Xray 实测结果见 `docs/xray-findings.md`。
 

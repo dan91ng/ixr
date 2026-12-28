@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import History from "../History.vue";
 import { bytes, time } from "../shared";
 import UsageTable from "./UsageTable.vue";
 import { call, useAction } from "./state";
@@ -23,6 +24,19 @@ const best = computed(() => {
 });
 const ports = computed(() => (data.value?.ports ?? []).map((p) => ({ ...p, name: `端口 ${p.port}`, extra: [p.name, `${p.rules} 条`, p.outlet] })));
 const users = computed(() => (data.value?.users ?? []).map((u) => ({ ...u, extra: [bytes(u.period)] })));
+
+// The chart: of everybody, or of one user, port or node.
+const DIMENSIONS = [["user", "用户"], ["port", "端口"], ["node", "出口节点"]] as const;
+const dimension = ref<"user" | "port" | "node">("user");
+const one = ref("");
+const choices = computed(() => {
+  const d = data.value;
+  if (!d) return [];
+  const rows = dimension.value === "user" ? d.users.map((u) => ({ ...u, name: `${u.name}（${u.username}）` })) : dimension.value === "node" ? d.nodes : d.ports.map((p) => ({ ...p, name: `${p.name}（${p.port}）` }));
+  return rows.map((r) => ({ id: String(r.id), name: r.name + (r.deleted ? "（已删除）" : "") }));
+});
+const about = computed(() => ({ dimension: dimension.value, ...(one.value ? { id: one.value } : {}) }));
+const history = (q: string) => call("GET", "/history?" + q);
 
 const load = () => run(async () => { data.value = await call<Data>("GET", "/usage"); }, true);
 async function toggle(id: number) {
@@ -48,6 +62,14 @@ onMounted(load);
         <div class="metric"><span>用户总流量</span><b>{{ bytes(sum(data.users)) }}</b></div>
         <div class="metric warn"><span>计数开始</span><b class="small">{{ time(data.since) }}</b></div>
       </div>
+      <div class="card">
+        <div class="section-head"><h3>流量走势和排行</h3><div class="actions chart-of">
+          <label>统计 <select v-model="dimension" aria-label="统计" @change="one = ''"><option v-for="[id, text] in DIMENSIONS" :key="id" :value="id">{{ text }}</option></select></label>
+          <label>对象 <select v-model="one" aria-label="对象"><option value="">全部</option><option v-for="c in choices" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
+        </div></div>
+        <History :get="history" :about="about" :ranking="one ? '该用户各线路用量' : '用量最多'" />
+      </div>
+      <div class="section-head top-space"><h3>累计总量</h3></div>
       <div class="card">
         <div class="section-head"><h3>各端口流量统计</h3></div>
         <UsageTable first="监听端口" :more="['别名', '规则数', '默认出口']" :rows="ports" empty="还没有端口统计数据，产生流量后显示。" />

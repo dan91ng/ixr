@@ -4,7 +4,7 @@ import ServerInfo from "./ServerInfo.vue";
 import SettingInput from "./SettingInput.vue";
 import { app, change, load, shown, typed, useAction } from "./state";
 
-const all = computed(() => app.data!.settings);
+const all = computed(() => app.data!.settings.filter((s) => !s.key.startsWith("notify."))); // these have a page of their own
 const groups = computed(() => [...new Set(all.value.map((s) => s.group))]);
 const values = reactive<Record<string, any>>(Object.fromEntries(all.value.map((s) => [s.key, shown(s)])));
 const { busy, problem, run } = useAction();
@@ -24,7 +24,7 @@ const save = () => run(async () => {
       <div v-for="g in groups" :key="g" class="card">
         <h3>{{ g }}</h3>
         <div class="grid">
-          <div v-for="s in all.filter((x) => x.group === g)" :key="s.key" class="field">
+          <div v-for="s in all.filter((x) => x.group === g)" :key="s.key" class="field" :class="{ span: s.kind === 'lines' }">
             <label :for="s.key">{{ s.label }}</label>
             <SettingInput v-model="values[s.key]" :setting="s" />
             <span class="hint">{{ s.help }}</span>

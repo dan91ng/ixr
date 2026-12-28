@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from ixr import audit
 from ixr.db.models import DnsServer, Node, Pool, PoolMember, Port, Rule
 from ixr.errors import ApiError
-from ixr.manage import _get, _In, bad, visible_name
+from ixr.manage import _get, _In, bad, checked_test_url, visible_name
 from ixr.settings.registry import host
 
 MAX_ITEMS = 5000
@@ -40,6 +40,7 @@ class PoolIn(_In):
     keyword: str = ""
     member_ids: list[int] = []
     fallback_node_id: int | None = None  # empty: block
+    test_url: str | None = None  # left out: as it is; "": none
 
 
 class DnsIn(_In):
@@ -211,9 +212,11 @@ def save_pool(s: Session, d: PoolIn, pool_id: int | None = None) -> Pool:
         raise ApiError(409, "system_pool", f"“{p.name}”总是包含全部启用的节点，只能修改回退出口")
     fallback = _get(s, Node, d.fallback_node_id, "所选回退节点").id if d.fallback_node_id else None
     members = {_get(s, Node, i, "所选节点").id for i in d.member_ids}
+    test_url = (p.test_url if p else None) if d.test_url is None else checked_test_url(d.test_url)
     if p is None:
         p = Pool()
         s.add(p)
+    p.test_url = test_url
     p.name, p.keyword, p.fallback_type, p.fallback_node_id = name, keyword, "node" if fallback else "block", fallback
     s.flush()
     have = set(s.scalars(select(PoolMember.node_id).where(PoolMember.pool_id == p.id)))

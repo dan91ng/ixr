@@ -9,7 +9,7 @@ import pytest
 from conftest import sign_in
 from ixr import manage, monitor, routing
 from ixr.app import create_app
-from ixr.db.models import Job, Node, NodeStatus, Pool, PoolMember, Port, Rule
+from ixr.db.models import Job, Node, NodeStatus, NodeTest, Pool, PoolMember, Port, Rule
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, PortIn
 from ixr.monitor import Monitor, note
@@ -233,6 +233,7 @@ def test_requests_are_queued_once(db, watch, monkeypatch):
     def fail(*_):
         raise ConnectionError
     monkeypatch.setattr(monitor, "through", fail)
+    monkeypatch.setattr(monitor, "attempt", lambda *_: (None, "超时"))
     first = watch.request("admin")
     assert watch.request("admin") == first and watch.request("admin", watch.a) != first
     for i, words in ((watch.b, "停用"), (99, "不存在")):
@@ -241,9 +242,77 @@ def test_requests_are_queued_once(db, watch, monkeypatch):
     watch.run_jobs()
     with db.read() as s:
         j = s.get_one(Job, first)
-        assert (j.queue, j.state, j.stage) == ("probe", "succeeded", "done") and "1 个不通：a" in j.message
+        assert (j.queue, j.state, j.stage) == ("probe", "succeeded", "done")
+        assert j.message.endswith("1 个不通：a；打不开测试地址：a")
     st = watch.status(watch.a)
     assert st.state == "watching" and st.exit_ip is None and st.exit_checked_at
+
+
+def test_opening_the_test_addresses(cfg, db, watch, monkeypatch):
+    """The ordinary address, a node's own, that of a pool; and what is not the node's fault (N-04)."""
+    with db.write() as s:
+        store.put(s, {"health.test_url": "http://t.example.com/204"}, "test")
+        c = node(s, cfg, "c dn42", test_url="https://own.example.com/")
+        s.flush()
+        s.get_one(Node, watch.b).enabled = True
+        pool = s.scalars(select(Pool).where(Pool.name == "DN42")).one()
+        pool.test_url = "tcp://192.0.2.53:53"
+        ports = {n.probe_port: n.name for n in s.scalars(select(Node))}
+        ids = {"a": watch.a, "b": watch.b, "c dn42": c.id}
+        dn42 = pool.id
+    asked, bad = [], set()
+
+    def attempt(port, url):
+        asked.append((ports[port], url))
+        return (None, "超时") if ports[port] in bad else (30, None)
+    monkeypatch.setattr(monitor, "attempt", attempt)
+
+    def last(n):
+        with db.read() as s:
+            rows = s.scalars(select(NodeTest).order_by(NodeTest.id.desc()).limit(n)).all()
+            return sorted((next(k for k, v in ids.items() if v == t.node_id), t.pool_id == dn42, t.ok, t.doubtful) for t in rows)
+    assert watch.test() == ""
+    assert sorted(asked) == [("a", "http://t.example.com/204"), ("b", "http://t.example.com/204"),
+                             ("c dn42", "https://own.example.com/"), ("c dn42", "tcp://192.0.2.53:53")]
+    bad.add("a")
+    assert watch.test() == "打不开测试地址：a"
+    assert last(4) == [("a", False, False, False), ("b", False, True, False), ("c dn42", False, True, False),
+                       ("c dn42", True, True, False)]
+    bad |= set(ids)
+    assert "本机网络" in watch.test()
+    assert last(4) == [("a", False, False, True), ("b", False, False, True), ("c dn42", False, False, True),
+                       ("c dn42", True, False, False)]
+    asked.clear()
+    watch.test(watch.a)
+    assert asked == [("a", "http://t.example.com/204")] and last(1) == [("a", False, False, False)]
+    with db.write() as s:
+        assert "测试地址" in str(pytest.raises(ApiError, node, s, cfg, "d", test_url="ftp://x").value)
+        n = manage.save_node(s, cfg, NodeIn(name="c dn42", address="node.invalid", port=443, id=str(uuid.uuid4())), c.id)
+        assert n.test_url == "https://own.example.com/"  # not mentioned: stays
+        fast = s.scalars(select(Pool).where(Pool.name == "DN42")).one()
+        assert routing.save_pool(s, PoolIn(name="DN42", keyword="DN42"), dn42).test_url == "tcp://192.0.2.53:53"
+        assert routing.save_pool(s, PoolIn(name="DN42", keyword="DN42", test_url=" "), dn42).test_url is None and fast
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_asking_a_dns_server_through_a_node(right):
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        c, _ = listener.accept()
+        with c:
+            c.recv(3)
+            c.sendall(b"\x05\x00")
+            c.recv(300)
+            c.sendall(b"\x05\x00\x00\x01" + bytes(6))
+            query = c.recv(600)
+            c.sendall(b"\0\x0c" + (query[2:4] if right else bytes([query[2] ^ 1, query[3]])) + b"\x81\x80" + bytes(8))
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    ms, why = monitor.attempt(listener.getsockname()[1], "tcp://192.0.2.53:53")
+    t.join(5)
+    listener.close()
+    assert (ms is not None, why) == (right, None if right else "连接失败")
 
 
 def test_reach():

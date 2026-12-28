@@ -124,6 +124,7 @@ ACTIONS = {
     "backup_password_set": "设置备份密码", "backup_password_changed": "更换备份密码", "backup_made": "生成备份",
     "backup_failed": "自动备份失败", "backup_downloaded": "下载备份", "backup_deleted": "删除备份",
     "backup_restored": "从备份恢复",
+    "telegram_set": "设置 Telegram 机器人", "telegram_removed": "移除 Telegram 机器人", "telegram_tested": "发送测试通知",
 }
 TABLES = {"users": "用户", "grants": "授权", "nodes": "节点", "lines": "线路", "ports": "端口", "rules": "规则",
           "pools": "自动池", "dns_servers": "DNS 服务器", "settings": "设置", "tutorials": "教程",
@@ -139,6 +140,7 @@ FIELDS = {
     "skip_fallback": "只用于匹配的域名", "title": "标题", "platform": "平台", "body": "正文", "downloads": "下载链接",
     "id": "UUID", "security": "加密方式", "network": "传输方式", "header_type": "伪装类型", "host": "伪装域名", "path": "路径",
     "tls": "TLS", "sni": "SNI", "alpn": "ALPN", "fingerprint": "浏览器指纹", "cert_sha256": "证书指纹",
+    "test_url": "测试地址",
 }
 HIDDEN = {"kind", "line_id", "is_system", "target_name", "sort_order"}  # said by the name of the row, or of no use to anybody
 WORDS = {

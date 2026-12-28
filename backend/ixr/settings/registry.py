@@ -4,6 +4,7 @@ Initial values are NOT here: they are in ixr/seed/initial.py and are used only w
 A setting added later gets its value from the database migration that introduces it (R-5).
 """
 import ipaddress
+import re
 import string
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,9 +12,12 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ixr import clients
+
 GROUPS = {
     "system": "系统", "entry": "入口与连接地址", "route": "路由", "subscription": "订阅", "health": "健康检查",
     "stats": "统计与保留时间", "security": "安全", "backup": "备份", "ui": "界面",
+    "notify": "通知",
 }
 
 
@@ -118,6 +122,40 @@ def ports(v):
 ports.form = {"kind": "numbers"}
 
 
+def test_address(v):
+    """What can be opened through a node: a web address, or a DNS server to ask."""
+    v = text(500)(v)
+    if not v.lower().startswith("tcp://"):
+        return url()(v)
+    try:
+        u = urlsplit(v)
+        if u.username or u.password or u.path or u.query or u.fragment or not u.port:
+            raise ValueError
+        name = host(u.hostname or "")
+    except ValueError:
+        raise ValueError("DNS 服务器要写成 tcp://IP:端口") from None
+    return f"tcp://{f'[{name}]' if ':' in name else name}:{u.port}"
+
+
+def lines(v):
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise ValueError("必须是每行一项的列表")
+    v = [x.strip() for x in v if x.strip()]
+    if len(v) > 2000 or any(len(x) > 500 or not x.isprintable() for x in v):
+        raise ValueError("行数太多、太长，或含有不允许的字符")
+    return v
+
+
+lines.form = {"kind": "lines"}
+
+
+def chat(v):
+    v = str(v).strip()
+    if not re.fullmatch(r"-?[0-9]{1,20}|@[A-Za-z0-9_]{4,64}", v):
+        raise ValueError("要填数字编号，或 @ 开头的频道名称")
+    return v
+
+
 def zone(v):
     try:
         ZoneInfo(v)
@@ -189,19 +227,26 @@ _ALL = [
          "占位符：{username} 用户名，{alias} 端口别名"),
     Spec("subscription.line_name", "subscription", "线路节点名格式", template("username", "line"),
          "占位符：{username} 用户名，{line} 线路名"),
-    Spec("subscription.surge_interval", "subscription", "Surge 更新间隔（秒）", integer(300, 2592000)),
+    Spec("subscription.surge_interval", "subscription", "更新间隔（秒）", integer(300, 2592000), "用于 Surge、Clash 和 sing-box"),
+    Spec("subscription.groups", "subscription", "Clash 和 sing-box 的分组", lines,
+         "每行一个：名称 = select, 成员…；或 url-test（自动选最快的）。成员可以是 {nodes}（用户的全部节点）、DIRECT 或其他分组"),
+    Spec("subscription.rules", "subscription", "Clash 和 sing-box 的规则", lines,
+         "每行一条，从上往下匹配，最后一行是 MATCH,去向。去向可以是分组、DIRECT 或 REJECT。sing-box 会跳过 GEOIP（LAN 除外）"),
 
     Spec("health.interval", "health", "检查间隔（秒）", integer(10, 3600)),
     Spec("health.timeout", "health", "连接超时（秒）", integer(1, 30)),
     Spec("health.concurrency", "health", "同时检查数", integer(1, 32)),
     Spec("health.fail_threshold", "health", "连续失败几次算离线", integer(1, 20)),
     Spec("health.recover_threshold", "health", "连续成功几次算恢复", integer(1, 20)),
+    Spec("health.test_url", "health", "可用性测试地址", test_address, "定时经过每个节点打开它；节点可以另外指定"),
+    Spec("health.test_interval", "health", "可用性测试间隔（秒）", integer(60, 86400)),
     Spec("health.ip_check_url", "health", "出口 IP 检测地址", url()),
     Spec("health.ip_cache_seconds", "health", "出口 IP 结果有效时间（秒）", integer(30, 86400)),
 
     Spec("stats.interval", "stats", "流量采集间隔（秒）", integer(10, 600)),
     Spec("stats.hourly_days", "stats", "小时数据保留天数", integer(1, 730)),
     Spec("stats.daily_days", "stats", "日数据保留天数", integer(30, 3650)),
+    Spec("stats.test_days", "stats", "可用性测试记录保留天数", integer(1, 90)),
     Spec("stats.job_days", "stats", "任务记录保留天数", integer(1, 365)),
     Spec("stats.audit_days", "stats", "审计日志保留天数", integer(90, 3650)),
 
@@ -219,6 +264,19 @@ _ALL = [
     Spec("backup.keep", "backup", "保留最近几份自动备份", integer(1, 90), "手动生成的备份不会自动删除"),
 
     Spec("ui.page_size", "ui", "每页条数", integer(10, 200)),
+
+    Spec("notify.telegram_chat", "notify", "接收会话", chat, "你和机器人的会话编号，或群组、频道的编号", optional=True),
+    Spec("notify.telegram_api", "notify", "Telegram 接口地址", url(origin_only=True), "只有使用自建的转发时才需要修改"),
+    Spec("notify.nodes", "notify", "节点离线或恢复", boolean, "包括可用性测试连续失败"),
+    Spec("notify.apply", "notify", "应用配置失败", boolean),
+    Spec("notify.xray", "notify", "Xray 停止运行", boolean),
+    Spec("notify.expiry", "notify", "用户快到期", boolean),
+    Spec("notify.quota", "notify", "用户流量快用完或已用完", boolean),
+    Spec("notify.backup", "notify", "自动备份失败", boolean),
+    Spec("notify.login", "notify", "管理员登录失败过多", boolean),
+    Spec("notify.expiry_days", "notify", "到期前几天提醒", integer(1, 30)),
+    Spec("notify.quota_percent", "notify", "用量达到百分之几提醒", integer(1, 99), "用完时总会再提醒一次"),
+    Spec("notify.cooldown", "notify", "同一件事至少隔几分钟再提醒", integer(1, 1440)),
 ]
 SETTINGS: dict[str, Spec] = {s.key: s for s in _ALL}
 
@@ -227,3 +285,11 @@ def check_together(values: dict[str, Any]) -> None:
     """Limits that involve more than one setting."""
     if values["entry.probe_port_first"] > values["entry.probe_port_last"]:
         raise SettingError("entry.probe_port_last", "探测端口：结束不能小于起始")
+    try:
+        clients.parse_groups(values["subscription.groups"])
+    except ValueError as e:
+        raise SettingError("subscription.groups", f"{SETTINGS['subscription.groups'].label}：{e}") from None
+    try:
+        clients.parse(values["subscription.groups"], values["subscription.rules"])
+    except ValueError as e:
+        raise SettingError("subscription.rules", f"{SETTINGS['subscription.rules'].label}：{e}") from None

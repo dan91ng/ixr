@@ -5,6 +5,7 @@ nothing, which answers 409 `restart_needed` without saving if people would be di
 none / users / saved / restart. With `restart` the status is 202 and `job` is the number to poll at /jobs/{id}.
 """
 from collections import defaultdict
+from datetime import date, timedelta
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
@@ -14,7 +15,21 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ixr import __version__, audit, auth, manage, monitor, revisions, routing, subscription, system, totp, traffic, vmess
+from ixr import (
+    __version__,
+    audit,
+    auth,
+    history,
+    manage,
+    monitor,
+    revisions,
+    routing,
+    subscription,
+    system,
+    totp,
+    traffic,
+    vmess,
+)
 from ixr.auth import PasswordIn
 from ixr.db.models import (
     Admin,
@@ -25,6 +40,7 @@ from ixr.db.models import (
     Line,
     Node,
     NodeStatus,
+    NodeTest,
     Pool,
     PoolMember,
     Port,
@@ -97,7 +113,7 @@ def overview(request: Request):
         members: dict[int, list[int]] = defaultdict(list)
         for m in s.scalars(select(PoolMember)):
             members[m.pool_id].append(m.node_id)
-        nodes = []
+        nodes, tests = [], _tests(s)
         for n in s.scalars(select(Node).where(Node.deleted_at.is_(None)).order_by(Node.name)):
             line = lines.get(n.id)
             # The UUID is left out here and fetched only when asked for (F-10).
@@ -106,6 +122,7 @@ def overview(request: Request):
                           "line_id": line.id if line else None, "grants": grants.get(line.id, 0) if line else 0,
                           "line_name": line.display_name if line else None, "line_order": line.sort_order if line else 0,
                           "status": _status(n, status.get(n.id)),
+                          "test": tests.get(n.id) if n.enabled else None,
                           "traffic": moved.get(("node", n.id), 0)})
         ports = [{"id": p.id, "port": p.port, "alias": p.alias, "enabled": p.enabled, "outlet_type": p.outlet_type,
                   "outlet_id": p.outlet_node_id or p.outlet_pool_id, "grants": port_grants.get(p.id, 0),
@@ -113,7 +130,8 @@ def overview(request: Request):
                   "traffic": moved.get(("port", p.id), 0)}
                  for p in s.scalars(select(Port).where(Port.deleted_at.is_(None)).order_by(Port.port))]
         pools = [{"id": p.id, "name": p.name, "keyword": p.keyword, "is_system": p.is_system, "member_ids": members[p.id],
-                  "fallback_node_id": p.fallback_node_id} for p in s.scalars(select(Pool).order_by(Pool.id))]
+                  "fallback_node_id": p.fallback_node_id, "test_url": p.test_url}
+                 for p in s.scalars(select(Pool).order_by(Pool.id))]
         rules = [{"id": r.id, "port_id": r.port_id, "name": r.name, "enabled": r.enabled, "match_all": r.match_all,
                   "domains": r.domains, "ips": r.ips, "outlet_type": r.outlet_type,
                   "outlet_id": r.outlet_node_id or r.outlet_pool_id, "outlet_ip": r.outlet_ip}
@@ -138,6 +156,20 @@ def _status(n: Node, st: NodeStatus | None) -> dict[str, Any] | None:
         return None  # nothing measured yet with the present settings
     return {k: getattr(st, k) for k in ("state", "state_since", "latency_ms", "checked_at", "resolved_ip", "exit_ip", "exit_ms",
                                         "exit_checked_at")}
+
+
+def _tests(s: Session) -> dict[int, dict[str, Any]]:
+    """Per node: the latest test, and how many of the last 24 hours worked. When everything failed at once does not count."""
+    counted = {i: (n, ok) for i, n, ok in s.execute(
+        select(NodeTest.node_id, func.count(), func.sum(NodeTest.ok)).where(
+            NodeTest.pool_id.is_(None), NodeTest.doubtful.is_(False), NodeTest.at > utcnow() - timedelta(days=1))
+        .group_by(NodeTest.node_id))}
+    last = select(func.max(NodeTest.id)).where(NodeTest.pool_id.is_(None)).group_by(NodeTest.node_id)
+    out = {}
+    for t in s.scalars(select(NodeTest).where(NodeTest.id.in_(last))):
+        n, ok = counted.get(t.node_id, (0, 0))
+        out[t.node_id] = {"ok": t.ok, "ms": t.ms, "at": t.at, "count": n, "rate": ok / n * 100 if n else None}
+    return out
 
 
 @router.put("/settings")
@@ -166,7 +198,20 @@ def one_node(request: Request, node_id: int):
     with request.app.state.db.read() as s:
         n = manage._get(s, Node, node_id, "节点")
         return {"name": n.name, "address": n.address, "port": n.port, "enabled": n.enabled,
-                "probe_port": n.probe_port, **n.params}
+                "probe_port": n.probe_port, "test_url": n.test_url or "", **n.params}
+
+
+@router.get("/nodes/{node_id}/tests")
+def node_tests(request: Request, node_id: int):
+    """The latest results, newest first (N-04)."""
+    with request.app.state.db.read() as s:
+        n = manage._get(s, Node, node_id, "节点")
+        pools = {p.id: p for p in s.scalars(select(Pool))}
+        rows = s.scalars(select(NodeTest).where(NodeTest.node_id == n.id).order_by(NodeTest.id.desc()).limit(200))
+        return {"name": n.name, "url": n.test_url or store.get(s, "health.test_url"), "days": store.get(s, "stats.test_days"),
+                "tests": [{"id": t.id, "at": t.at, "ok": t.ok, "ms": t.ms, "problem": t.problem, "doubtful": t.doubtful,
+                           "pool": pools[t.pool_id].name if t.pool_id else None}
+                          for t in rows if t.pool_id is None or t.pool_id in pools]}
 
 
 @router.get("/nodes/{node_id}/link")
@@ -359,7 +404,7 @@ def one_user(request: Request, user_id: int):
                 "total_bytes": u.total_up + u.total_down,
                 "port_ids": [g.port_id for g in grants if g.kind == "port"],
                 "line_ids": [g.line_id for g in grants if g.kind == "line"],
-                "subscriptions": {f: subscription.url(base, u, f) for f in ("v2ray", "surge")} if base else {},
+                "subscriptions": subscription.urls(base, u),
                 "grants": [{"id": g.id, "target": manage.target_name(s, g), "kind": g.kind,
                             "total_bytes": g.total_up + g.total_down,
                             **links.get(g.id, {})} for g in grants]}
@@ -443,6 +488,12 @@ def usage_of_user(request: Request, user_id: int):
             r |= {"kind": g.kind, "name": manage.target_name(s, g), "up": r["up"] + g.total_up, "down": r["down"] + g.total_down,
                   "active": r["active"] or g.active}
         return {"grants": sorted(rows.values(), key=lambda r: -(r["up"] + r["down"]))}
+
+
+@router.get("/history")
+def usage_history(request: Request, dimension: str = "user", id: int | None = None, range: str = "24h",
+                  since: date | None = None, until: date | None = None):
+    return history.look(request, dimension, id, range, since, until)
 
 
 # ---------- applying and versions ----------

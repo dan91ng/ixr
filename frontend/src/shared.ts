@@ -51,6 +51,10 @@ export function duration(from: string | null): string {
   return d ? `${d} 天 ${h} 小时` : h ? `${h} 小时 ${m} 分钟` : `${m} 分钟`;
 }
 
+// Formats of the subscription, as users know the programs.
+export const FORMATS = [["v2ray", "VMess"], ["surge", "Surge"], ["clash", "Clash"], ["sing-box", "sing-box"]] as const;
+export type Subscriptions = Partial<Record<(typeof FORMATS)[number][0], string>>;
+
 export const STATUS: Record<string, string> = { active: "正常", disabled: "已停用", quota_exhausted: "额度耗尽", expired: "已到期" };
 
 export async function copy(text: string): Promise<boolean> {
