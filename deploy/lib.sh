@@ -27,7 +27,7 @@ wait_for_services() {
   local host=$1 _
   case $host in 0.0.0.0) host=127.0.0.1 ;; ::) host=::1 ;; esac
   for _ in $(seq 60); do
-    if /usr/bin/python3 - "$host" "$2" <<'EOF' && systemctl is-active --quiet ixr-xray.service; then return 0; fi
+    if "$APP/python/bin/python3.13" -I -B - "$host" "$2" <<'EOF' && systemctl is-active --quiet ixr-xray.service; then return 0; fi
 import http.client, sys
 c = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=3)
 try:

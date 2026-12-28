@@ -14,14 +14,19 @@ OLD=$APP.old
 (cd "$here" && sha256sum --quiet --strict -c SHA256SUMS) || die "安装包不完整或被改动过"
 [ -f "$DATA/ixr.db" ] && [ -f "$CONF/server.toml" ] && { [ -f "$APP/VERSION" ] || [ -f "$OLD/VERSION" ]; } \
   || die "没有找到已安装的 IXR，请用 install.sh 安装"
-/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info[:2] != (3, 13))' || die "需要系统自带的 Python 3.13"
+python=$here/app/python/bin/python3.13
+"$python" -I -B -c 'import sqlite3, ssl' || die "安装包自带的 Python 在这台机器上无法运行"
 free_mb=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
+for u in $UNITS; do  # what our own services use now is there for their successors
+  used=$(systemctl show -p MemoryCurrent --value "$u")
+  [[ ! $used =~ ^[0-9]{1,12}$ ]] || free_mb=$((free_mb + used / 1048576))
+done
 [ "$free_mb" -ge 350 ] || die "可用内存只有 ${free_mb} MB，低于 350 MB，没有改动任何内容"
 need_kb=$(( $(du -sk "$here/app" "$DATA/ixr.db" | awk '{n += $1} END {print n}') * 2 ))
 [ "$(df -Pk "$APP" "$DATA" 2>/dev/null | awk 'NR > 1 {print $4}' | sort -n | head -1)" -ge "$need_kb" ] || die "磁盘空间不够，没有改动任何内容"
 
 # Listen address, port, and all ports that belong to us.
-read -r listen port OUR_PORTS < <(/usr/bin/python3 - "$CONF" <<'EOF'
+read -r listen port OUR_PORTS < <("$python" -I -B - "$CONF" <<'EOF'
 import json, pathlib, sys, tomllib
 conf = pathlib.Path(sys.argv[1])
 c = tomllib.loads((conf / "server.toml").read_text())
@@ -43,6 +48,8 @@ go_back() {
   systemctl stop ixr-panel.service || true
   local copy; copy=$(cat "$OLD/.upgrade/database" 2>/dev/null || true)
   if [ -n "$copy" ] && [ -f "$copy" ]; then
+    # Kept for the case that something was changed in the meantime.
+    if ! cmp -s "$copy" "$DATA/ixr.db"; then mv "$DATA/ixr.db" "$DATA/backups/replaced-$(date -u +%Y%m%dT%H%M%SZ).db"; fi
     rm -f "$DATA/ixr.db-wal" "$DATA/ixr.db-shm"
     install -m 600 -o ixr -g ixr "$copy" "$DATA/ixr.db.back"
     mv -f "$DATA/ixr.db.back" "$DATA/ixr.db"
@@ -66,13 +73,17 @@ undo() {
   trap - ERR INT TERM HUP
   say "升级没有成功，正在退回原来的版本……" >&2
   journalctl -u ixr-panel.service -n 20 --no-pager -o cat 2>/dev/null >&2 || true
-  if [ -e "$OLD" ]; then go_back; else rm -rf "$APP.new"; systemctl start ixr-panel.service; fi
+  if [ -e "$OLD" ]; then go_back; else rm -rf "$APP.new" "$APP/.upgrade"; systemctl start ixr-panel.service; fi
   if wait_for_services "$listen" "$port"; then say "已退回版本 $(cat "$APP/VERSION")" >&2; else say "已退回，但服务没有正常工作，请检查" >&2; fi
   [ $old = 0 ] || verify_old_system 升级 >&2
   exit 1
 }
 
-if [ -e "$OLD" ]; then
+if [ -e "$OLD" ] && [ -f "$APP/VERSION" ] && systemctl is-active --quiet ixr-panel.service && wait_for_services "$listen" "$port"; then
+  # Only the clean-up was missing. Going back now would throw away what has been changed since.
+  say "上次升级已经完成，只是没有清理"
+  rm -rf "$OLD"
+elif [ -e "$OLD" ]; then
   say "上次升级没有完成，先退回原来的版本"
   go_back
   wait_for_services "$listen" "$port" || die "退回原来的版本后服务没有正常工作，请检查 journalctl -u ixr-panel"
@@ -91,7 +102,7 @@ chmod -R u=rwX,go=rX "$APP.new"
 systemctl stop ixr-panel.service
 # As the panel's user: the directory is its own, and it could have put a link there.
 copy=$DATA/backups/before-upgrade-$(date -u +%Y%m%dT%H%M%SZ).db
-runuser -u ixr -- /usr/bin/python3 -I - "$DATA/ixr.db" "$copy" <<'EOF'
+runuser -u ixr -- "$APP.new/python/bin/python3.13" -I -B - "$DATA/ixr.db" "$copy" <<'EOF'
 import os, pathlib, sqlite3, sys
 os.umask(0o077)
 source, target = sys.argv[1:]

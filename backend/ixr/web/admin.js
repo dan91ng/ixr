@@ -4,7 +4,7 @@ const $ = (id) => document.getElementById(id);
 const STATUS = { active: "正常", disabled: "已停用", expired: "已到期", quota_exhausted: "流量用完" };
 const APPLIED = { none: "已保存", users: "已保存，用户立即生效，没有断开连接", saved: "已保存，等待应用" };
 const STAGES = { queued: "排队中", applying: "正在重启 Xray 并检查", restoring: "新配置没有生效，正在恢复上一个版本" };
-const VERSION_STATE = { pending: "等待应用", applied: "已生效", rolled_back: "已回滚" };
+const VERSION_STATE = { pending: "等待应用", applied: "曾经使用", rolled_back: "已回滚" };
 let state = null, page = 1;
 
 function el(tag, props = {}, ...kids) {
@@ -237,7 +237,7 @@ async function refresh() {
 async function refreshRevisions() {
   const r = await api("GET", "/revisions");
   table("revisions", ["版本", "时间", "内容", "状态", ""], r.revisions.map((v) => [v.id, new Date(v.created_at).toLocaleString("zh-CN"), v.summary,
-    v.id === r.current ? "正在使用" : VERSION_STATE[v.state], v.id === r.current ? [] : [
+    v.id === r.current ? "正在使用" : VERSION_STATE[v.state], v.id === r.current || v.state === "pending" ? [] : [
       button("恢复到此版本", async () => { if (confirm(`恢复到版本 ${v.id}？之后的配置修改会被撤销，用户不受影响。`)) await change("POST", `/revisions/${v.id}/restore`); })]]), "还没有版本");
 }
 const applyNow = guard(async () => { const r = await api("POST", "/apply"); await follow(r.job); await refresh(); });

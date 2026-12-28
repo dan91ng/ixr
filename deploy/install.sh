@@ -37,8 +37,6 @@ fi
 [ "${ID:-}" = debian ] && { [ "${VERSION_ID:-}" = 12 ] || [ "${VERSION_ID:-}" = 13 ]; } || die "只支持 Debian 12 和 13"
 [ "$(uname -m)" = x86_64 ] || die "只支持 amd64"
 [ -d /run/systemd/system ] || die "需要 systemd"
-/usr/bin/python3 -c 'import sys, sqlite3, ssl; sys.exit(sys.version_info[:2] != (3, 13))' 2>/dev/null \
-  || die "需要系统自带的 Python 3.13（Debian 13 默认就是）"
 missing=()
 for need in ss:iproute2 paste:coreutils pkaction:polkitd useradd:passwd; do
   command -v "${need%%:*}" >/dev/null || missing+=("${need##*:}")
@@ -47,6 +45,7 @@ done
 [[ $port =~ ^[0-9]+$ ]] || die "端口必须是数字"
 
 (cd "$here" && sha256sum --quiet --strict -c SHA256SUMS) || die "安装包不完整或被改动过"
+"$here/app/python/bin/python3.13" -I -B -c 'import sqlite3, ssl' || die "安装包自带的 Python 在这台机器上无法运行"
 
 [ ! -e "$DATA/ixr.db" ] || die "发现已有数据库 $DATA/ixr.db。为避免覆盖数据，安装已中止，没有改动任何内容。升级请用升级脚本"
 for p in "$APP" "$DATA" "$CONF" "$POLKIT" "$UNIT_DIR/ixr-panel.service" "$UNIT_DIR/ixr-xray.service"; do

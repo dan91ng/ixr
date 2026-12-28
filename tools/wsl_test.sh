@@ -2,9 +2,10 @@
 # Copy the working tree into WSL and run all tests there, each file as its own process at the same time.
 # Run as root in WSL: bash tools/wsl_test.sh [--install] [tests/test_x.py ...]
 #   --install  also build the package and run tools/install_test.sh
-# Expects: user "dev" with a virtualenv in ~/venv, Xray 26.11.9 with its zip in /opt/xray-dev (see README).
+# Expects: user "dev" with a virtualenv in ~/venv, Xray 26.11.9 in /opt/xray-dev (see README).
+# The files that go into the package are kept in /opt/ixr-build.
 set -u
-src=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd); dst=/home/dev/ixr-next; zip=/opt/xray-dev/Xray-linux-64.zip
+src=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd); dst=/home/dev/ixr-next
 install=0; [ "${1:-}" != --install ] || { install=1; shift; }
 if [ "$src" != $dst ]; then
   rsync -a --delete --chmod=D755,F644 --exclude .git --exclude .venv --exclude __pycache__ --exclude '*.egg-info' \
@@ -24,8 +25,8 @@ for f in "${files[@]}"; do
 done
 start ruff su dev -c "~/venv/bin/ruff check -q --no-cache backend tests tools"
 if [ $install = 1 ]; then
-  start install bash -c "PYTHON=/home/dev/venv/bin/python bash tools/build_release.sh $(dirname $zip) /opt/ixr-dist &&
-    XRAY_DIR=/opt/xray-dev bash tools/install_test.sh \$(ls -t /opt/ixr-dist/ixr-*.tar.gz | head -1) /home/dev/venv/bin/python"
+  start install bash -c "bash tools/build_release.sh /opt/ixr-build /opt/ixr-dist &&
+    XRAY_DIR=/opt/xray-dev bash tools/install_test.sh \$(ls -t /opt/ixr-dist/ixr-*.tar.gz | head -1) /home/dev/venv/bin/python \$(ls -t /opt/ixr-dist/ixr-*.tar.gz | sed -n 2p)"
 fi
 for i in "${!pids[@]}"; do
   log=$logs/${names[$i]}

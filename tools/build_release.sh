@@ -1,36 +1,51 @@
 #!/bin/bash
-# Build the installation package. Usage: build_release.sh <directory with the Xray 26.11.9 zip> <output directory>
+# Build the installation package. Usage: build_release.sh <directory for the two downloads> <output directory>
+# Downloads Xray 26.11.9 and a standalone Python 3.13 into that directory unless they are there; both are checked.
 # Everything is inside the package, so the server downloads and compiles nothing.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-xray_dir=$(realpath "$1"); out=$(realpath -m "$2")
+files=$(realpath "$1"); out=$(realpath -m "$2")
 XRAY_SHA256=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
-zip=$xray_dir/Xray-linux-64.zip
-[ -f "$zip" ] || curl -fsSL --retry 3 -o "$zip" https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
-echo "$XRAY_SHA256  $zip" | sha256sum --quiet -c -
+PYTHON_SHA256=ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7
+zip=$files/Xray-linux-64.zip
+tgz=$files/cpython-3.13.18+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+fetch() {  # file, sha256, address
+  [ -f "$1" ] || { curl -fsSL --retry 3 -o "$1.part" "$3"; echo "$2  $1.part" | sha256sum --quiet -c -; mv "$1.part" "$1"; }
+  echo "$2  $1" | sha256sum --quiet -c -
+}
+fetch "$zip" $XRAY_SHA256 https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+fetch "$tgz" $PYTHON_SHA256 "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/$(basename "$tgz" | sed s/+/%2B/)"
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/backend/pyproject.toml")
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 pkg=$work/ixr-$version; mkdir -p "$pkg/app/bin" "$out"
-python=${PYTHON:-python3}
-"$python" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 13))' || { echo "needs Python 3.13" >&2; exit 1; }
+tar -xzf "$tgz" -C "$pkg/app"
+py=$pkg/app/python; python=$py/bin/python3.13
 "$python" -m pip install -q --disable-pip-version-check --no-compile --only-binary :all: --require-hashes \
   -r "$root/backend/requirements.lock" --target "$pkg/app/site"
 cp -r "$root/backend" "$work/src"
 "$python" -m pip install -q --disable-pip-version-check --no-compile --no-deps --target "$pkg/app/site" "$work/src"
 rm -rf "$pkg/app/site/bin"
+# The panel needs neither pip nor the windows, tests and headers of Python.
+if ldd "$python" | grep -q libpython; then echo "this Python needs its shared library, look at the clean-up below" >&2; exit 1; fi
+find "$py/bin" -mindepth 1 ! -name python3.13 -delete
+rm -rf "$py/include" "$py/share" "$py"/lib/{pkgconfig,tcl*,tk*,itcl*,thread*,libtcl*,libtk*,libpython*}
+rm -rf "$py"/lib/python3.13/{test,idlelib,tkinter,turtledemo,turtle.py,ensurepip,config-3.13*,lib-dynload/_tkinter*} "$py"/lib/python3.13/site-packages/*
+# Compiled in advance, because the program directory is read-only later. Not tied to file times, which installing changes.
+find "$pkg/app" -name __pycache__ -prune -exec rm -rf {} +
+"$python" -I -m compileall -q --invalidation-mode unchecked-hash -s "$pkg/app" -p /opt/ixr "$py/lib/python3.13" "$pkg/app/site"
 unzip -q "$zip" xray geoip.dat geosite.dat -d "$pkg/app/bin"
 cat > "$pkg/app/bin/ixr" <<'EOF'
 #!/bin/sh
 # -I: ignore the environment and the user's own packages. -B: the program directory is read-only.
-exec /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, "/opt/ixr/site"); from ixr.cli import main; main()' "$@"
+exec /opt/ixr/python/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0, "/opt/ixr/site"); from ixr.cli import main; main()' "$@"
 EOF
 chmod 755 "$pkg/app/bin/ixr" "$pkg/app/bin/xray"
 echo "$version" > "$pkg/app/VERSION"
 cp "$root"/deploy/{install.sh,upgrade.sh,uninstall.sh,lib.sh,ixr-panel.service,ixr-xray.service,50-ixr.rules} "$pkg/"
 chmod 755 "$pkg/install.sh" "$pkg/upgrade.sh" "$pkg/uninstall.sh"
 # Windows line endings would break the scripts and units (B-14).
-if grep -rlI $'\r' "$pkg" --include='*.sh' --include='*.service' --include='*.rules' --include=ixr --include='*.py'; then
+if grep -rlI $'\r' "$pkg" --include='*.sh' --include='*.service' --include='*.rules' --include=ixr --include='*.py' --exclude-dir=python; then
   echo "CRLF line endings in the files above" >&2; exit 1
 fi
 (cd "$pkg" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
