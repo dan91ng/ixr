@@ -1,11 +1,12 @@
-"""Links, the temporary password, and the checks behind the admin interface. No Xray needed."""
+"""Links and the checks behind the admin interface. No Xray needed."""
 import base64
 import json
 import re
 import socket
 
 import pytest
-from ixr import door, manage, vmess
+from conftest import sign_in
+from ixr import manage, vmess
 from ixr.app import create_app
 from ixr.db.models import Grant, Line, Node, Port, Rule, User
 from ixr.errors import ApiError
@@ -169,50 +170,28 @@ def test_search_takes_wildcards_literally(db):
         assert s.scalars(select(User.username).where(manage.search("a_"))).all() == ["a_b"]
 
 
-# ---------- the temporary password ----------
-@pytest.fixture
-def web(cfg, tmp_path):
-    """The panel with the door, but without a usable Xray."""
-    f = tmp_path / "door"
-    password = door.create(f)
-    c = cfg.model_copy(update={"panel": cfg.panel.model_copy(update={"access_password_file": f}),
-                               "xray": cfg.xray.model_copy(update={"binary": tmp_path / "none"})})
-    with TestClient(create_app(c), client=("127.0.0.1", 5), follow_redirects=False) as client:
-        client.password = password
-        yield client
-
-
-def test_everything_is_closed_without_the_password(web):
-    for path in ("/", "/admin", "/static/admin.js", "/anything"):
-        r = web.get(path)
-        assert r.status_code == 401 and "访问密码" in r.text and "frame-ancestors 'none'" in r.headers["content-security-policy"]
-    for path in ("/api/health", "/api/admin/overview", "/api/admin/users"):
-        assert web.get(path).json()["error"]["code"] == "locked"
-    assert web.post("/api/admin/users", json={"username": "eve"}).status_code == 401
-    assert web.get("/subscription.php?token=x").status_code == 404  # has its own token
-
-
-def test_door(web, tmp_path):
-    assert web.password not in (tmp_path / "door").read_text() and (tmp_path / "door").stat().st_mode & 0o077 == 0
-    r = web.post("/enter", data={"password": "wrong"})
-    assert r.status_code == 401 and "set-cookie" not in r.headers
-    assert web.post("/enter", data={"password": "x" * 5000}).status_code == 413
-    r = web.post("/enter", data={"password": web.password}, headers={"X-Forwarded-Proto": "https"})
-    assert r.status_code == 303 and re.search(r"HttpOnly.*SameSite=lax.*Secure", r.headers["set-cookie"])
-    web.post("/enter", data={"password": web.password})  # again without https, so that the test client sends the cookie back
-    assert "IXR 后台" in web.get("/admin").text
-    state = web.get("/api/admin/overview").json()
-    assert web.post("/api/admin/users", json={"username": "alice"}).json()["error"]["code"] == "csrf"
-    assert web.get("/static/../door.py").status_code == 404 and web.get("/static/door.py").status_code == 404
-    # No Xray here: nothing is saved, and the administrator is told why.
-    r = web.post("/api/admin/users", json={"username": "alice"}, headers={"X-CSRF-Token": state["csrf"]})
-    assert r.status_code == 409 and r.json()["error"]["code"] == "xray_refused"
-    assert web.get("/api/admin/users").json()["total"] == 0
-
-
-def test_no_admin_interface_without_a_door(cfg):
-    with TestClient(create_app(cfg), client=("127.0.0.1", 5)) as c:
-        assert c.get("/admin").status_code == c.get("/api/admin/overview").status_code == 404
+# ---------- the interface without a usable Xray ----------
+def test_pages_and_refusals(cfg, db, admin, tmp_path):
+    c = cfg.model_copy(update={"xray": cfg.xray.model_copy(update={"binary": tmp_path / "none"})})
+    with TestClient(create_app(c), client=("127.0.0.1", 5), follow_redirects=False) as web:
+        for path in ("/", "/admin"):
+            r = web.get(path)
+            assert r.status_code == 200 and "<div id=\"app\">" in r.text and r.headers["cache-control"] == "no-store"
+            assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+            script = re.search(r'src="(/static/[^"]+)"', r.text)[1]
+            assert "immutable" in web.get(script).headers["cache-control"]
+        assert web.get("/static/../app.py").status_code == web.get("/static/none.js").status_code == 404
+        old = ("/admin.php", "/users-admin.php?x=1", "/user.php")
+        assert [web.get(p).headers["location"] for p in old] == ["/admin", "/admin", "/"]
+        r = web.post("/api/auth/login", content=b"x" * 3_000_000)  # from a stranger
+        assert r.status_code == 413 and r.json()["error"]["code"] == "too_large"
+        sign_in(web, admin)
+        # No Xray here: nothing is saved, and the administrator is told why.
+        r = web.post("/api/admin/users", json={"username": "alice"})
+        assert r.status_code == 409 and r.json()["error"]["code"] == "xray_refused"
+        assert web.get("/api/admin/users").json()["total"] == 0
+        r = web.post("/api/admin/users", json={"username": "alice", "password": 5})
+        assert r.json()["error"] == {"code": "invalid_input", "message": "提交的内容格式不对", "field": "password"}
 
 
 def test_subscription_errors(cfg, db):

@@ -2,13 +2,16 @@
 import re
 import secrets
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session, object_session
 
+from ixr import auth, quota
 from ixr.config import ServerConfig
 from ixr.db.models import DnsServer, Grant, Line, Node, Pool, PoolMember, Port, Rule, User
 from ixr.db.types import utcnow
@@ -54,6 +57,11 @@ class UserIn(_In):
     username: str
     display_name: str = ""
     enabled: bool = True
+    password: str = ""  # empty: none for a new user (who then cannot sign in), unchanged for an existing one
+    quota_bytes: int | None = None  # empty: no limit
+    expires_at: str | None = None  # local time of the system's time zone, e.g. 2030-01-31T23:59; empty: never
+    reset_mode: str = "none"
+    reset_value: int | None = None
     port_ids: list[int] | None = None  # empty: leave the grants of this kind alone
     line_ids: list[int] | None = None
 
@@ -203,7 +211,7 @@ def _active(s: Session, **target) -> list[Grant]:
 
 def revoke(grants: list[Grant], reason: str) -> None:
     for g in grants:
-        g.active, g.revoked_at, g.revoke_reason = False, utcnow(), reason
+        g.active, g.revoked_at, g.revoke_reason, g.quiet_rounds = False, utcnow(), reason, 0
         object_session(g).info.setdefault("revoked", []).append(g)  # noted on the version, so a rollback can undo it
 
 
@@ -273,6 +281,41 @@ def delete_port(s: Session, port_id: int, confirmed: bool) -> Port:
 
 
 # ---------- users and grants ----------
+def _expiry(s: Session, text: str | None) -> datetime | None:
+    if not (text or "").strip():
+        return None
+    try:
+        t = datetime.fromisoformat(text.strip())
+        if not 2000 <= t.year < 2200:
+            raise ValueError
+    except ValueError:
+        raise bad("expires_at", "到期时间格式不对") from None
+    return t if t.tzinfo else t.replace(tzinfo=ZoneInfo(store.get(s, "system.timezone")))
+
+
+def _limits(s: Session, u: User, d: UserIn, given: set[str]) -> None:
+    """Quota, expiry and reset rhythm; what was left out of the request stays as it is."""
+    now = utcnow()
+    if "quota_bytes" in given:
+        if d.quota_bytes is not None and not 0 < d.quota_bytes < 2 ** 60:
+            raise bad("quota_bytes", "流量额度必须大于 0，不限额请留空")
+        u.quota_bytes = d.quota_bytes
+    if "expires_at" in given:
+        u.expires_at = _expiry(s, d.expires_at)
+    if given & {"reset_mode", "reset_value"}:
+        if d.reset_mode not in quota.MODES:
+            raise bad("reset_mode", "不认识这种重置方式")
+        need, value = quota.MODES[d.reset_mode], d.reset_value
+        if need is None:
+            value = None
+        elif value is None or not need[1] <= value <= need[2]:
+            raise bad("reset_value", f"{need[0]}：必须在 {need[1]} 到 {need[2]} 之间")
+        if (u.reset_mode, u.reset_value) != (d.reset_mode, value):
+            u.reset_mode, u.reset_value, u.next_reset_at = d.reset_mode, value, None
+            u.next_reset_at = quota.next_reset(u, now, store.get(s, "system.timezone"))
+    u.status = user_status(u, now)
+
+
 def save_user(s: Session, d: UserIn, user_id: int | None = None) -> User:
     u = _get(s, User, user_id, "用户") if user_id else None
     name = d.username.strip()
@@ -286,7 +329,9 @@ def save_user(s: Session, d: UserIn, user_id: int | None = None) -> User:
         s.add(u)
     u.username, u.display_name, u.enabled = name, display, d.enabled
     s.flush()
-    u.status = user_status(u, utcnow())
+    if d.password:
+        auth.set_password(s, u, auth.new_password(s, "password", d.password))
+    _limits(s, u, d, d.model_fields_set)
     _set_grants(s, u, d)
     return u
 
@@ -316,6 +361,13 @@ def delete_user(s: Session, user_id: int) -> User:
     u = _get(s, User, user_id, "用户")
     revoke(_active(s, user_id=u.id), "用户已删除")
     u.deleted_at = utcnow()
+    auth.set_password(s, u, None)  # ends the sessions
+    return u
+
+
+def clear_usage(s: Session, user_id: int) -> User:
+    u = _get(s, User, user_id, "用户")
+    quota.clear(u, utcnow())
     return u
 
 
@@ -340,9 +392,12 @@ def new_uuid(s: Session, grant_id: int, value: str | None) -> Grant:
 
 
 # ---------- settings ----------
-def save_settings(s: Session, cfg: ServerConfig, changes: dict[str, Any]) -> None:
+def save_settings(s: Session, cfg: ServerConfig, changes: dict[str, Any], actor: str = "admin") -> None:
     old_ix = store.get(s, "entry.ix_port")
-    store.put(s, changes, "admin")
+    if "system.timezone" in store.put(s, changes, actor):
+        zone, now = store.get(s, "system.timezone"), utcnow()
+        for u in s.scalars(select(User).where(User.next_reset_at.is_not(None), User.reset_mode != "every_n_days")):
+            u.next_reset_at = quota.next_reset(u, now, zone)
     ix = store.get(s, "entry.ix_port")
     if ix is not None and ix != old_ix:
         check_port("entry.ix_port", ix, taken_ports(s, cfg, but_ix=True), in_use_already=False)

@@ -125,6 +125,7 @@ install -m 644 "$here/ixr-panel.service" "$here/ixr-xray.service" "$UNIT_DIR/"
 install -m 644 "$here/50-ixr.rules" "$POLKIT"
 systemctl daemon-reload
 runuser -u ixr -- "$APP/bin/ixr" upgrade
+password=$(runuser -u ixr -- "$APP/bin/ixr" admin-password --if-missing 2>/dev/null)  # versions before 1.0.0.dev3 had no administrator
 for f in bin/xray bin/geoip.dat bin/geosite.dat; do
   cmp -s "$OLD/$f" "$APP/$f" || { say "Xray 程序有更新，重启 ixr-xray"; systemctl restart ixr-xray.service; break; }
 done
@@ -132,7 +133,11 @@ systemctl start ixr-panel.service
 wait_for_services "$listen" "$port" || { say "新版本没有在 30 秒内正常工作" >&2; undo; }
 trap - ERR INT TERM HUP
 rm -rf "$OLD"
+# The temporary password for the whole site is gone since 1.0.0.dev3. Not earlier, because the old version needs it.
+sed -i '/^# 临时访问密码/d; /^access_password_file = /d' "$CONF/server.toml"
+rm -f "$CONF/access-password"
 # Keep the copies of the last three upgrades.
 ls -1t "$DATA"/backups/before-upgrade-*.db | tail -n +4 | xargs -r rm -f
 [ $old = 0 ] || verify_old_system 升级
 say "升级完成：$from → $to。升级前的数据库备份在 $copy"
+[ -z "$password" ] || say "已创建管理员 admin，密码（只显示这一次，登录后可以修改）：$password"

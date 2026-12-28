@@ -3,8 +3,11 @@ import shutil
 from pathlib import Path
 
 import pytest
-from ixr import config, secret
+from ixr import config, passwords, secret
 from ixr.db import lifecycle
+from ixr.db.models import Admin
+
+PASSWORD = "correct-horse"
 
 TOML = """
 [panel]
@@ -58,6 +61,21 @@ def db(cfg):
     d = lifecycle.open_database(cfg)
     yield d
     d.close()
+
+
+@pytest.fixture
+def admin(db):
+    """An administrator whose password is PASSWORD. Returns the name."""
+    with db.write() as s:
+        s.add(Admin(username="boss", password_hash=passwords.hash_password(PASSWORD)))
+    return "boss"
+
+
+def sign_in(client, name):
+    """The client keeps the cookie and sends the token with every request."""
+    r = client.post("/api/auth/admin/login", json={"username": name, "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    client.headers["X-CSRF-Token"] = client.get("/api/admin/me").json()["csrf"]
 
 
 ROOT = Path(__file__).resolve().parent.parent

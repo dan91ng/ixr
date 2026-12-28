@@ -11,14 +11,14 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from ixr import revisions
+from ixr import audit, quota, revisions, traffic
 from ixr.config import ServerConfig
 from ixr.db.engine import Database
 from ixr.db.models import ConfigRevision, Job
@@ -51,6 +51,8 @@ class Applier:
         self.lock = threading.Lock()  # one change or one job at a time
         self.problem: str | None = None  # shown in the panel
         self._sync_failures = 0
+        self._cleaned: datetime | None = None
+        self.settled_at: datetime | None = None
         self._stop = False
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -60,7 +62,10 @@ class Applier:
                   actor: str = "admin", when: When = "now") -> Changed[T]:
         """Run `work` in one transaction and bring Xray in line. A configuration Xray refuses is not saved at all."""
         with self.lock:
+            sample = self._sample()
             with self.db.write() as s:
+                if sample:  # bill what was used so far, before anybody loses a grant or has the quota cleared
+                    traffic.settle(s, sample, utcnow())
                 before = structure(render(s, self.cfg.xray.api))
                 value = work(s)
                 s.flush()
@@ -128,6 +133,9 @@ class Applier:
                     self.problem = message
                 self._note(number, stage=stage, message=message, state="succeeded" if stage == "done" else "failed",
                            finished_at=utcnow())
+                if stage != "done":
+                    with self.db.write() as s:
+                        audit.record(s, audit.SYSTEM, "apply_failed", success=False, job=number, message=message)
 
     def _note(self, number: int, **values) -> None:
         with self.db.write() as s:
@@ -164,30 +172,54 @@ class Applier:
                 self.problem = f"启动时应用 Xray 配置失败：{e}"
                 log.exception("启动时应用 Xray 配置失败")
 
-    def check_users(self) -> None:
-        """Every minute: does Xray know exactly the users it should? Also takes care of users that have expired."""
+    def _sample(self) -> traffic.Sample | None:
+        try:
+            pid = self.service.pid()
+            sample = self.xray.sample(pid) if pid else None
+            self.settled_at = utcnow() if sample else self.settled_at
+            return sample
+        except XrayError as e:
+            log.warning("这一轮没有结算流量：%s", e)
+            return None
+
+    def tick(self) -> None:
+        """Every minute: settle the traffic, start new quota periods, then let Xray know exactly the users it should."""
         with self.lock:
-            with self.db.read() as s:
+            sample, now = self._sample(), utcnow()
+            with self.db.write() as s:
+                if sample:
+                    traffic.settle(s, sample, now)
+                quota.run_resets(s, now)
+                quota.refresh_status(s, now)
+                if self._cleaned is None or now - self._cleaned > timedelta(hours=6):
+                    traffic.clean_up(s, now)
+                    self._cleaned = now
+                s.flush()
                 new = render(s, self.cfg.xray.api)
             old = self._on_disk()
             if old is not None and not self.marker.exists():  # otherwise a restart failed; the problem is already on display
                 self._put_users(old, new)
 
     # ---------- background thread ----------
-    def start(self, interval: float = 60) -> None:
+    def _interval(self) -> int:
+        with self.db.read() as s:
+            return store.get(s, "stats.interval")
+
+    def start(self) -> None:
         self.prepare()
 
         def loop():
             self.align()
-            due = time.monotonic() + interval
+            due = time.monotonic() + self._interval()
             while not self._stop:
                 try:
                     self.run_jobs()
                     if time.monotonic() >= due:
-                        due = time.monotonic() + interval
-                        self.check_users()
+                        due = time.monotonic() + 60  # in case the next line fails
+                        due = time.monotonic() + self._interval()
+                        self.tick()
                 except Exception:
-                    log.exception("核对 Xray 时出错")
+                    log.exception("结算流量或核对 Xray 时出错")
                 self._wake.wait(max(0.0, due - time.monotonic()))
                 self._wake.clear()
         self._thread = threading.Thread(target=loop, name="xray", daemon=True)
@@ -283,7 +315,12 @@ class Applier:
         return "rolled_back", f"{why}。已恢复到上一个版本，这次的修改没有生效"
 
     def _replace(self, new: dict[str, Any]) -> None:
-        # Stage 6 settles the traffic counters here, before the restart sets them to zero.
+        try:
+            if sample := self._sample():  # the restart sets the counters to zero
+                with self.db.write() as s:
+                    traffic.settle(s, sample, utcnow())
+        except Exception:
+            log.exception("重启 Xray 前没能结算流量")
         self.marker.touch(mode=0o600)
         self._write(dump(new))
         self.service.restart()

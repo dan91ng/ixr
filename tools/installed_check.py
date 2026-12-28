@@ -1,6 +1,6 @@
-"""Checks an installed panel through its public face: password, nodes, users, subscription, real connections.
+"""Checks an installed panel through its public face: signing in, nodes, users, subscription, real connections.
 
-Usage: installed_check.py <access password>. Runs on the test machine only, never on a server.
+Usage: installed_check.py <administrator's password>. Runs on the test machine only, never on a server.
 """
 import base64
 import json
@@ -47,11 +47,11 @@ def links(user):
 
 
 password = sys.argv[1]
-assert http("GET", "/admin")[0].status == 401
-r, _ = http("POST", "/enter", "password=" + password)
-assert r.status == 303
+assert http("GET", "/")[0].status == http("GET", "/admin")[0].status == 200 and http("GET", "/api/admin/me")[0].status == 401
+r, text = http("POST", "/api/auth/admin/login", json.dumps({"username": "admin", "password": password}), {"Content-Type": "application/json"})
+assert r.status == 200, text
 cookie = r.headers["Set-Cookie"].split(";")[0]
-csrf = api("GET", "/overview")["csrf"]
+csrf = api("GET", "/me")["csrf"]
 
 d = pathlib.Path(tempfile.mkdtemp())
 land = Landing(d)
@@ -64,7 +64,7 @@ try:
     line = {x["name"]: x["line_id"] for x in api("GET", "/overview")["nodes"]}
     port = api("POST", "/ports", {"port": free_port(), "alias": "main", "outlet_type": "node", "outlet_id": nodes[3]})["id"]
     pid = main_pid("ixr-xray.service")
-    alice = api("POST", "/users", {"username": "alice", "port_ids": [port], "line_ids": list(line.values())})["id"]
+    alice = api("POST", "/users", {"username": "alice", "password": password + "x", "port_ids": [port], "line_ids": list(line.values())})["id"]
     c = Client(d, links(alice))
     clients.append(c)
     got = {name: c.go(name) for name in c.socks}
@@ -80,6 +80,10 @@ try:
         api("DELETE", f"/users/{bob}")
         assert b.go("bob | IX | n2") == "blocked" and ask(s) == "node1"
     assert main_pid("ixr-xray.service") == pid
+    r, text = http("POST", "/api/auth/login", json.dumps({"username": "alice", "password": password + "x"}), {"Content-Type": "application/json"})
+    assert r.status == 200, text
+    r, text = http("GET", "/api/portal/me", headers={"Cookie": r.headers["Set-Cookie"].split(";")[0]})
+    assert len(json.loads(text)["nodes"]) == 4 and len(json.loads(text)["tutorials"]) == 2
     print("users changed, Xray kept its process number", pid)
 
     # Kill the real panel in the middle of applying; systemd starts it again and everything has to agree afterwards.

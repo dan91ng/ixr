@@ -1,4 +1,5 @@
 """Talking to the Xray program: checking a configuration, restarting the service, listing and changing users."""
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Protocol
 
+from ixr import traffic
 from ixr.config import XraySection
 
 
@@ -47,6 +49,16 @@ class SystemdService:
     def pid(self) -> int:
         out = dict(x.split("=", 1) for x in self._run("show", "-p", "MainPID,ActiveState", self.unit).splitlines() if "=" in x)
         return int(out.get("MainPID", 0)) if out.get("ActiveState") == "active" else 0
+
+
+def process_identity(pid: int, proc: Path = Path("/proc")) -> int:
+    """A number that is different for every process, also across reboots. 0: there is no such process, or it cannot be told."""
+    try:
+        boot = (proc / "sys/kernel/random/boot_id").read_text().strip()
+        started = (proc / str(pid) / "stat").read_text().rpartition(")")[2].split()[19]
+    except (OSError, IndexError):
+        return 0
+    return int.from_bytes(hashlib.sha256(f"{boot} {pid} {started}".encode()).digest()[:7]) or 1
 
 
 class Xray:
@@ -104,6 +116,18 @@ class Xray:
             return {u["email"]: u["account"]["id"] for u in json.loads(r.stdout or "{}").get("users") or []}
         except (ValueError, KeyError, TypeError) as e:
             raise XrayError("看不懂 Xray 返回的用户列表") from e
+
+    def sample(self, pid: int) -> traffic.Sample | None:
+        """The traffic counters. None: Xray was replaced meanwhile, so nobody can say whose numbers these are."""
+        process = process_identity(pid)
+        r = self._api("statsquery")
+        if r.returncode:
+            raise XrayError("读取流量统计失败：" + self.reason(r.stderr))
+        try:
+            found = traffic.parse(json.loads(r.stdout or "{}"), process)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise XrayError("看不懂 Xray 返回的流量统计") from e
+        return found if process_identity(pid) == process else None
 
     # adu and rmu report success even when they did nothing, so callers must look at users() afterwards.
     def remove(self, tag: str, emails: list[str]) -> None:

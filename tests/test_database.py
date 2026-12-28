@@ -108,8 +108,8 @@ def test_migrations_match_models(db):
 def _next_version(tmp_path, body):
     d = tmp_path / "migrations"
     shutil.copytree(lifecycle.MIGRATIONS, d, ignore=shutil.ignore_patterns("__pycache__"))
-    (d / "versions/0002_next.py").write_text(
-        "import sqlalchemy as sa\nfrom alembic import op\nrevision='0002'\ndown_revision='0001'\n"
+    (d / "versions/0003_next.py").write_text(
+        "import sqlalchemy as sa\nfrom alembic import op\nrevision='0003'\ndown_revision='0002'\n"
         "def upgrade():\n" + body)
     return d
 
@@ -126,8 +126,8 @@ def test_upgrade_keeps_user_values(cfg, db, tmp_path):
 """)
     with pytest.raises(DatabaseError, match="ixr upgrade"):
         lifecycle.open_database(cfg, d)
-    assert lifecycle.upgrade(cfg, d) == ("0001", "0002")
-    assert lifecycle.upgrade(cfg, d) == ("0002", "0002")
+    assert lifecycle.upgrade(cfg, d) == ("0002", "0003")
+    assert lifecycle.upgrade(cfg, d) == ("0003", "0003")
     db2 = lifecycle.open_database(cfg, d)
     with db2.read() as s:
         assert store.get(s, "health.interval") == 120

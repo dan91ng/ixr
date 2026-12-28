@@ -265,7 +265,7 @@ class Grant(IdMixin, Base):
     revoke_revision_id: Mapped[int | None] = mapped_column(ForeignKey("config_revisions.id", ondelete="SET NULL"))
     base_up: Mapped[int] = mapped_column(default=0)
     base_down: Mapped[int] = mapped_column(default=0)
-    process_epoch: Mapped[int] = mapped_column(default=0)  # start time of the Xray process the baseline belongs to
+    process_epoch: Mapped[int] = mapped_column(default=0)  # the Xray process the baseline belongs to; 0: not known
     total_up: Mapped[int] = mapped_column(default=0)
     total_down: Mapped[int] = mapped_column(default=0)
     quiet_rounds: Mapped[int] = mapped_column(default=0)  # after revoking: settle until 3 rounds without change (B-16)
@@ -302,7 +302,7 @@ class CounterPending(Base):
 
 
 class _Traffic:
-    bucket: Mapped[datetime] = mapped_column(primary_key=True)  # start of the hour / day, UTC
+    bucket: Mapped[datetime] = mapped_column(primary_key=True)  # start of the hour, or of the day in the system's time zone
     dimension: Mapped[str] = mapped_column(primary_key=True)  # user / grant / port / node
     object_id: Mapped[int] = mapped_column(primary_key=True)
     up: Mapped[int]
@@ -321,6 +321,20 @@ class TrafficHourly(_Traffic, Base):
 
 class TrafficDaily(_Traffic, Base):
     __tablename__ = "traffic_daily"
+
+
+class TrafficCounter(Base):
+    """Totals of ports and nodes. Users and grants carry their own. Port 0 is the shared IX entry."""
+    __tablename__ = "traffic_counters"
+    __table_args__ = (CheckConstraint(one_of("dimension", "port", "node"), "dimension"), {"sqlite_with_rowid": False})
+    dimension: Mapped[str] = mapped_column(primary_key=True)
+    object_id: Mapped[int] = mapped_column(primary_key=True)
+    base_up: Mapped[int]
+    base_down: Mapped[int]
+    process_epoch: Mapped[int]
+    total_up: Mapped[int]
+    total_down: Mapped[int]
+    since: Mapped[datetime]
 
 
 class NodeStatus(Base):

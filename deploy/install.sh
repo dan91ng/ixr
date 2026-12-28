@@ -1,8 +1,8 @@
 #!/bin/bash
 # 全新安装 IXR。先完成全部检查再动手；中途失败会撤销本次所做的一切。
-# 用法：install.sh [--coexist] [--public-url URL] [--entry-address 地址]
+# 用法：install.sh [--coexist] [--public-url URL] [--entry-address 地址] [--admin 管理员用户名]
 #                  [--listen 地址] [--port 端口] [--trusted-proxy IP或网段]... [--discover-proxy]
-# 前几项也可以用环境变量 IXR_PUBLIC_URL、IXR_ENTRY_ADDRESS 给出。
+# 前几项也可以用环境变量 IXR_PUBLIC_URL、IXR_ENTRY_ADDRESS、IXR_ADMIN 给出。管理员用户名不填就是 admin，密码随机生成。
 set -Eeuo pipefail
 umask 022
 export LC_ALL=C.UTF-8
@@ -10,15 +10,15 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$here/lib.sh"
 
 coexist=0 discover=false listen=127.0.0.1 port=13198 api_port=10086 proxies=()
-public_url=${IXR_PUBLIC_URL:-} entry=${IXR_ENTRY_ADDRESS:-}
+public_url=${IXR_PUBLIC_URL:-} entry=${IXR_ENTRY_ADDRESS:-} admin=${IXR_ADMIN:-}
 while [ $# -gt 0 ]; do
   case $1 in
     --coexist) coexist=1 ;;
     --discover-proxy) discover=true ;;
-    --public-url|--entry-address|--listen|--port|--trusted-proxy)
+    --public-url|--entry-address|--admin|--listen|--port|--trusted-proxy)
       [ $# -ge 2 ] || die "$1 后面缺少内容"
       case $1 in
-        --public-url) public_url=$2 ;; --entry-address) entry=$2 ;; --listen) listen=$2 ;; --port) port=$2 ;;
+        --public-url) public_url=$2 ;; --entry-address) entry=$2 ;; --admin) admin=$2 ;; --listen) listen=$2 ;; --port) port=$2 ;;
         --trusted-proxy) proxies+=("$2") ;;
       esac
       shift ;;
@@ -29,6 +29,7 @@ done
 if [ -t 0 ]; then
   [ -n "$public_url" ] || read -rp "面板公网地址（例如 https://panel.example.com，可留空）：" public_url
   [ -n "$entry" ] || read -rp "客户端连接地址（IP 或域名，可留空）：" entry
+  [ -n "$admin" ] || read -rp "管理员用户名（留空为 admin）：" admin
 fi
 
 # ---------- checks: nothing is changed up to the line "changes start here" ----------
@@ -43,6 +44,8 @@ for need in ss:iproute2 paste:coreutils pkaction:polkitd useradd:passwd; do
 done
 [ ${#missing[@]} = 0 ] || die "缺少系统软件包：${missing[*]}。请先自行安装，本脚本不会代为安装"
 [[ $port =~ ^[0-9]+$ ]] || die "端口必须是数字"
+admin=${admin:-admin}
+[[ $admin =~ ^[A-Za-z0-9_.-]{3,64}$ ]] || die "管理员用户名需要 3 到 64 位字母、数字、下划线、点或短横线"
 
 (cd "$here" && sha256sum --quiet --strict -c SHA256SUMS) || die "安装包不完整或被改动过"
 "$here/app/python/bin/python3.13" -I -B -c 'import sqlite3, ssl' || die "安装包自带的 Python 在这台机器上无法运行"
@@ -115,8 +118,6 @@ listen_port = $port
 trusted_proxies = [$toml_list]
 # 还不知道代理 IP 时用：拒绝所有请求，只记录连接来源
 discover_proxy = $discover
-# 临时访问密码，正式登录功能完成后去掉
-access_password_file = "$CONF/access-password"
 
 [storage]
 data_dir = "$DATA"
@@ -134,13 +135,13 @@ api = "127.0.0.1:$api_port"
 EOF
 chown root:ixr "$CONF/server.toml"
 chmod 640 "$CONF/server.toml"
-password=$("$APP/bin/ixr" door-password)
 args=()
 [ -z "$public_url" ] || args+=(--public-url "$public_url")
 [ -z "$entry" ] || args+=(--entry-address "$entry")
-# Creates the key as root, because the panel's user cannot write to /etc/ixr; both files are handed over right after.
+# Creates the key as root, because the panel's user cannot write to /etc/ixr; everything is handed over right after.
 "$APP/bin/ixr" init "${args[@]}"
-chown -R ixr:ixr "$DATA" "$CONF/secret.key" "$CONF/access-password"
+password=$("$APP/bin/ixr" admin-password --username "$admin" 2>/dev/null)
+chown -R ixr:ixr "$DATA" "$CONF/secret.key"
 
 install -m 644 "$here/ixr-panel.service" "$here/ixr-xray.service" "$UNIT_DIR/"
 install -D -m 644 "$here/50-ixr.rules" "$POLKIT"
@@ -152,4 +153,5 @@ wait_for_services "$listen" "$port" || { say "新服务没有在 30 秒内正常
 [ $old = 0 ] || verify_old_system 安装
 trap - ERR INT TERM HUP
 say "安装完成。面板监听 $listen:$port"
-say "访问密码（只显示这一次）：$password"
+say "后台地址：${public_url:-http://$listen:$port}/admin，管理员：$admin"
+say "管理员密码（只显示这一次，登录后可以修改）：$password"

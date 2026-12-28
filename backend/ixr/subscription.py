@@ -23,6 +23,7 @@ STATUS_TEXT = {"disabled": "已停用", "expired": "已到期", "quota_exhausted
 @dataclass(frozen=True)
 class Entry:
     grant_id: int
+    kind: str
     name: str
     address: str
     port: int
@@ -57,7 +58,7 @@ def entries(s: Session, u: User) -> list[Entry]:
     for g, name, address, port in found:
         # Clients drop or merge entries that share a name.
         seen[name] = seen.get(name, 0) + 1
-        out.append(Entry(g.id, name if seen[name] == 1 else f"{name} ({seen[name]})", address, port, g.uuid))
+        out.append(Entry(g.id, g.kind, name if seen[name] == 1 else f"{name} ({seen[name]})", address, port, g.uuid))
     return out
 
 

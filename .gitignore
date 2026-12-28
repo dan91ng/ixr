@@ -13,3 +13,4 @@ server.toml
 *.egg-info/
 build/
 .ruff_cache/
+/backend/ixr/web/

@@ -33,7 +33,7 @@ class PanelSection(_Section):
     trusted_proxies: list[str] = []
     # First deployment only: refuse every request and just log who connected, to learn the proxy's address (spec 8.9).
     discover_proxy: bool = False
-    # Temporary, until sign-in exists: without it the admin page is switched off altogether.
+    # Not used any more. Accepted because installations from before there was a sign-in still have it.
     access_password_file: AbsPath | None = None
 
     @field_validator("listen_host")

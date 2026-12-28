@@ -2,12 +2,16 @@
 import argparse
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 
-from ixr import __version__, config, door, logs, secret
+from sqlalchemy import select
+
+from ixr import __version__, audit, auth, config, logs, passwords, secret
 from ixr.db import lifecycle
 from ixr.db.engine import DatabaseError
+from ixr.db.models import Admin
 from ixr.settings.registry import SettingError
 
 
@@ -24,10 +28,32 @@ def cmd_upgrade(cfg, _):
     print(f"数据库结构已是最新（{after}）" if before == after else f"数据库结构已从 {before} 升级到 {after}")
 
 
-def cmd_door_password(cfg, _):
-    if cfg.panel.access_password_file is None:
-        raise config.ConfigError("配置文件里没有设置 access_password_file")
-    print(door.create(cfg.panel.access_password_file))
+def cmd_admin_password(cfg, args):
+    """Prints only the password on standard output, so that the installer can read it."""
+    with lifecycle.exclusive(cfg):
+        db = lifecycle.open_database(cfg)
+        try:
+            with db.write() as s:
+                admin = s.scalar(select(Admin).order_by(Admin.id).limit(1))
+                if admin and args.if_missing:
+                    return
+                if admin is None:
+                    admin = Admin(username="admin")
+                    s.add(admin)
+                if args.username:
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,64}", args.username):
+                        raise config.ConfigError("管理员用户名需要 3 到 64 位字母、数字、下划线、点或短横线")
+                    admin.username = args.username
+                password = passwords.generate()
+                admin.password_hash = passwords.hash_password(password)
+                s.flush()
+                auth.set_password(s, admin, admin.password_hash)
+                audit.record(s, audit.Actor("system", "服务器命令"), "admin_password_reset", admin)
+                name = admin.username
+        finally:
+            db.close()
+    print(f"管理员用户名：{name}。密码只显示这一次：", file=sys.stderr)
+    print(password)
 
 
 def cmd_check(cfg, _):
@@ -60,7 +86,10 @@ def main(argv: list[str] | None = None) -> None:
     c.set_defaults(run=cmd_init)
     sub.add_parser("serve", help="启动面板").set_defaults(run=cmd_serve)
     sub.add_parser("upgrade", help="升级数据库结构（先停止面板）").set_defaults(run=cmd_upgrade)
-    sub.add_parser("door-password", help="生成新的临时访问密码，重启面板后生效").set_defaults(run=cmd_door_password)
+    c = sub.add_parser("admin-password", help="重置管理员密码；还没有管理员时创建一个（先停止面板）")
+    c.add_argument("--username", help="同时改用这个用户名")
+    c.add_argument("--if-missing", action="store_true", help="已有管理员时什么都不做")
+    c.set_defaults(run=cmd_admin_password)
     sub.add_parser("check", help="检查配置文件和数据库").set_defaults(run=cmd_check)
     args = p.parse_args(argv)
     try:

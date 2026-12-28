@@ -3,10 +3,13 @@ import ipaddress
 import logging
 import time
 
+from fastapi import HTTPException
+
 from ixr.config import PanelSection
 
 log = logging.getLogger("ixr.http")
 LOOPBACK = ["127.0.0.0/8", "::1/128"]
+MAX_BODY = 2 * 1024 * 1024  # nothing the panel accepts is larger; keeps strangers from filling the memory
 
 
 def _ip(text: str):
@@ -69,7 +72,7 @@ class Gate:
             return
         client = self.client_ip(peer, scope["headers"])
         scope.setdefault("state", {})["client_ip"] = client
-        started, status = time.perf_counter(), 0
+        started, status, received = time.perf_counter(), 0, 0
 
         async def watch(message):
             nonlocal status
@@ -77,8 +80,16 @@ class Gate:
                 status = message["status"]
             await send(message)
 
+        async def limited():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_BODY:
+                raise HTTPException(413)
+            return message
+
         try:
-            await self.app(scope, receive, watch)
+            await self.app(scope, limited, watch)
         finally:
             # raw_path is still percent-encoded and has no query string, so no token and no line breaks get logged.
             path = (scope.get("raw_path") or b"").decode("ascii", "replace")[:200]

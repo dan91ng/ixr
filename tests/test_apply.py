@@ -139,7 +139,7 @@ def test_save_now_apply_later(world):
     w.do(lambda s: manage.save_user(s, UserIn(username="alice", enabled=False), alice))
     tag = f"port-{a:06d}"
     assert w.a.xray.users(tag) == {} and w.service.starts == starts
-    w.a.check_users()
+    w.a.tick()
     assert w.versions[-2:] == ["pending"] * 2 and w.service.starts == starts
     # So does taking away a port together with its grants: nobody keeps using it until the restart.
     w.do(lambda s: manage.save_user(s, UserIn(username="alice", enabled=True), alice))

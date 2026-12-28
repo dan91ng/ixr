@@ -61,6 +61,7 @@ refuses "中途失败：自动撤销，恢复原样" "已撤销" "$work/broken/i
 out=$(unshare -m sh -c 'mount --bind /bin/false /usr/bin/python3.13 && ! python3 -c 1 2>/dev/null && exec "$@"' - "${inst[@]}" 2>&1 </dev/null); rc=$?
 check "共存安装（系统没有 Python 3.13）" $rc; [ $rc = 0 ] || { echo "$out"; exit 1; }; echo "$out" | sed 's/）：.*/）：<hidden>/'
 password=${out##*：}
+[[ $password =~ ^[A-Za-z0-9]{16}$ ]] && [[ $out == *管理员：admin* ]]; check "安装时创建了管理员" $?
 is "两个服务都在运行" systemctl is-active ixr-panel.service ixr-xray.service
 [ "$(readlink /proc/"$(systemctl show -p MainPID --value ixr-panel.service)"/exe)" = /opt/ixr/python/bin/python3.13 ]; check "面板用的是自带的 Python" $?
 is "开机自启" systemctl is-enabled ixr-panel.service ixr-xray.service
@@ -126,7 +127,7 @@ code() { curl -s -o /dev/null -w '%{http_code}' "http://$1:13198/admin"; }
 journalctl -u ixr-panel.service --since -1min -o cat | grep -q "收到来自 $me 的连接"; check "日志里能看到来源 IP" $?
 sed -i "s|^trusted_proxies = .*|trusted_proxies = [\"$me\"]|; s|^discover_proxy = .*|discover_proxy = false|" /etc/ixr/server.toml
 systemctl restart ixr-panel.service; for _ in $(seq 40); do [ "$(code "$me")" != 000 ] && break; sleep 0.25; done
-[ "$(code "$me")$(code 127.0.0.1)" = 401403 ]; check "写入代理 IP 后只有它能访问" $?
+[ "$(code "$me")$(code 127.0.0.1)" = 200403 ]; check "写入代理 IP 后只有它能访问" $?
 "$pkg/uninstall.sh" --purge >/dev/null
 if [ -n "${3:-}" ]; then  # from the version that is really in use somewhere
   mkdir "$work/prev"; tar -xzf "$3" -C "$work/prev"; prev=$(echo "$work"/prev/ixr-*)
@@ -134,6 +135,14 @@ if [ -n "${3:-}" ]; then  # from the version that is really in use somewhere
   "$pkg/upgrade.sh" >"$work/up" 2>&1 </dev/null; rc=$?
   [ $rc = 0 ] && [ "$(cat /opt/ixr/VERSION)" = "$(cat "$pkg/app/VERSION")" ] && [ "$(xray_pid)" = "$was" ] && [ ! -e /var/lib/ixr/apply.pending ]
   check "从 $(cat "$prev/app/VERSION") 升级，Xray 没有重启" $?; [ $rc = 0 ] || cat "$work/up"
+  sign_in() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"username\":\"$1\",\"password\":\"$2\"}" http://127.0.0.1:13198/api/auth/admin/login; }
+  password=$(sed -n 's/^已创建管理员 admin.*）：//p' "$work/up")
+  [ -n "$password" ] && [ "$(sign_in admin "$password")" = 200 ] && [ "$(sign_in admin wrong-one)" = 401 ]; check "升级时创建了管理员，可以登录" $?
+  ! grep -q access_password /etc/ixr/server.toml && [ ! -e /etc/ixr/access-password ] && [ "$(stat -c '%U:%G %a' /etc/ixr/server.toml)" = "root:ixr 640" ]; check "升级后去掉了临时访问密码" $?
+  systemctl restart ixr-panel.service; for _ in $(seq 40); do [ "$(code 127.0.0.1)" = 200 ] && break; sleep 0.25; done
+  systemctl stop ixr-panel.service; new=$(runuser -u ixr -- /opt/ixr/bin/ixr admin-password --username boss 2>/dev/null); systemctl start ixr-panel.service
+  for _ in $(seq 40); do [ "$(code 127.0.0.1)" = 200 ] && break; sleep 0.25; done
+  [ "$(sign_in boss "$new")$(sign_in admin "$password")" = 200401 ]; check "用命令重置管理员密码和用户名" $?
   journalctl -u ixr-panel.service --since -1min -o cat | grep -E 'ERROR|Traceback' && check "升级后日志没有错误" 1 || check "升级后日志没有错误" 0
   "$pkg/uninstall.sh" --purge >/dev/null; [ "$fresh" = "$(snapshot)" ]; check "升级过再卸载也没有残留" $?
 fi

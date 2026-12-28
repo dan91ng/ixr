@@ -1,18 +1,22 @@
-"""/api/admin: what the (still very plain) admin page uses.
+"""/api/admin: everything the administrator's pages use. Only with an administrator's session (auth.py).
 
-Every change takes `?apply=`: now; later (save only, apply together with others); or nothing, which answers 409
-`restart_needed` without saving if people would be disconnected. `applied` in the answer: none / users / saved / restart.
-With `restart` the status is 202 and `job` is the number to poll at /jobs/{id}.
+Every change of the configuration or of users takes `?apply=`: now; later (save only, apply together with others); or
+nothing, which answers 409 `restart_needed` without saving if people would be disconnected. `applied` in the answer:
+none / users / saved / restart. With `restart` the status is 202 and `job` is the number to poll at /jobs/{id}.
 """
+from collections import defaultdict
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
-from ixr import __version__, manage, revisions, subscription, vmess
-from ixr.db.models import ConfigRevision, Grant, Job, Line, Node, Pool, Port, User
+from ixr import __version__, audit, auth, manage, revisions, subscription, traffic, vmess
+from ixr.auth import PasswordIn
+from ixr.db.models import Admin, ConfigRevision, Grant, Job, Line, Node, Pool, Port, Rule, TrafficCounter, User
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, PortIn, UserIn
@@ -20,19 +24,48 @@ from ixr.settings import store
 from ixr.settings.registry import SETTINGS
 from ixr.xray.render import user_status
 
-router = APIRouter(prefix="/api/admin")
-# The rest of the registry gets its page in stage 5.
-SHOWN_SETTINGS = ["system.panel_name", "system.public_url", "entry.ixr_address", "entry.ix_address", "entry.ix_port"]
+router = APIRouter(prefix="/api/admin", dependencies=[Depends(auth.admin_only)])
+# The rest of the registry gets its page together with routing.
+SHOWN_SETTINGS = ["system.panel_name", "system.public_url", "system.timezone", "system.monitor_url", "entry.ixr_address",
+                  "entry.ix_address", "entry.ix_port"]
 
 
-def _change(request: Request, work, summary) -> JSONResponse:
+def _change(request: Request, action: str, work, summary) -> JSONResponse:
     when = request.query_params.get("apply", "ask")
     if when not in ("ask", "now", "later"):
         raise ApiError(422, "invalid_input", "apply 只能是 now 或 later", "apply")
-    applier = request.app.state.applier
-    done = applier.change(work, summary, when=when)
+    applier, actor = request.app.state.applier, request.state.actor
+
+    def audited(s: Session):
+        s.flush()
+        with audit.watch(s) as changes:
+            value = work(s)
+        text = summary if isinstance(summary, str) else summary(value)
+        audit.record(s, actor, action, value, summary=text, changes=changes)
+        return value
+    done = applier.change(audited, summary, actor=actor.name, when=when)
     answer = {"id": getattr(done.value, "id", None), "applied": done.mode, "job": done.job, "problem": applier.problem}
     return JSONResponse(answer, 202 if done.job else 200)
+
+
+@router.get("/me")
+def me(request: Request):
+    with request.app.state.db.read() as s:
+        conf = store.get_many(s, ["system.panel_name", "system.timezone", "system.monitor_url", "security.password_min"])
+    return {"username": request.state.person.username, "csrf": request.state.session.csrf_token, "version": __version__,
+            "panel_name": conf["system.panel_name"], "timezone": conf["system.timezone"],
+            "monitor_url": conf["system.monitor_url"], "password_min": conf["security.password_min"]}
+
+
+@router.post("/password")
+def change_password(request: Request, body: PasswordIn):
+    auth.check_current(request, body)
+    with request.app.state.db.write() as s:
+        hashed = auth.new_password(s, "new_password", body.new_password)
+        person = s.get_one(Admin, request.state.person.id)
+        auth.set_password(s, person, hashed, keep=request.state.session.id)
+        audit.record(s, request.state.actor, "admin_password_changed", person)
+    return {"ok": True}
 
 
 @router.get("/overview")
@@ -43,6 +76,7 @@ def overview(request: Request):
                                 .group_by(Grant.line_id)).all())
         port_grants = dict(s.execute(select(Grant.port_id, func.count()).where(Grant.active, Grant.kind == "port")
                                      .group_by(Grant.port_id)).all())
+        moved = {(c.dimension, c.object_id): c.total_up + c.total_down for c in s.scalars(select(TrafficCounter))}
         lines = {x.node_id: x for x in s.scalars(select(Line).where(Line.deleted_at.is_(None), Line.enabled))}
         nodes = []
         for n in s.scalars(select(Node).where(Node.deleted_at.is_(None)).order_by(Node.name)):
@@ -50,18 +84,20 @@ def overview(request: Request):
             # The UUID is left out here and fetched only when asked for (F-10).
             nodes.append({"id": n.id, "name": n.name, "enabled": n.enabled, "address": n.address, "port": n.port,
                           "network": n.params["network"], "tls": n.params["tls"], "probe_port": n.probe_port,
-                          "line_id": line.id if line else None, "grants": grants.get(line.id, 0) if line else 0})
+                          "line_id": line.id if line else None, "grants": grants.get(line.id, 0) if line else 0,
+                          "traffic": moved.get(("node", n.id), 0)})
         ports = [{"id": p.id, "port": p.port, "alias": p.alias, "enabled": p.enabled, "outlet_type": p.outlet_type,
-                  "outlet_id": p.outlet_node_id or p.outlet_pool_id, "grants": port_grants.get(p.id, 0)}
+                  "outlet_id": p.outlet_node_id or p.outlet_pool_id, "grants": port_grants.get(p.id, 0),
+                  "traffic": moved.get(("port", p.id), 0)}
                  for p in s.scalars(select(Port).where(Port.deleted_at.is_(None)).order_by(Port.port))]
         pools = [{"id": p.id, "name": p.name} for p in s.scalars(select(Pool).order_by(Pool.id))]
         values = store.get_many(s, SHOWN_SETTINGS)
         users = s.scalar(select(func.count()).select_from(User).where(User.deleted_at.is_(None), User.kind == "normal"))
         waiting = revisions.pending(s)
         job = s.scalar(select(Job.id).where(Job.queue == "config", Job.state.in_(("queued", "running"))).order_by(Job.id.desc()))
-    return {"version": __version__, "csrf": request.state.csrf, "problem": st.applier.problem, "waiting": waiting, "job": job,
+    return {"problem": st.applier.problem, "waiting": waiting, "job": job,
             "nodes": nodes, "ports": ports,
-            "pools": pools, "user_count": users,
+            "pools": pools, "user_count": users, "traffic": sum(v for (d, _), v in moved.items() if d == "port"),
             "settings": [{"key": k, "label": SETTINGS[k].label, "help": SETTINGS[k].help, "value": v,
                           "number": k == "entry.ix_port"} for k, v in values.items()]}
 
@@ -70,7 +106,8 @@ def overview(request: Request):
 def settings(request: Request, changes: Annotated[dict[str, Any], Body()]):
     if extra := [k for k in changes if k not in SHOWN_SETTINGS]:
         raise ApiError(422, "invalid_setting", "这里不能修改这个设置", extra[0])
-    return _change(request, lambda s: manage.save_settings(s, request.app.state.cfg, changes), "修改设置")
+    return _change(request, "settings_changed", lambda s: manage.save_settings(
+        s, request.app.state.cfg, changes, request.state.actor.name), "修改设置")
 
 
 # ---------- nodes and lines ----------
@@ -98,19 +135,19 @@ def one_node(request: Request, node_id: int):
 
 @router.post("/nodes")
 def add_node(request: Request, body: NodeIn):
-    return _change(request, lambda s: manage.save_node(s, request.app.state.cfg, body),
+    return _change(request, "node_added", lambda s: manage.save_node(s, request.app.state.cfg, body),
                    lambda n: f"新增节点“{n.name}”")
 
 
 @router.put("/nodes/{node_id}")
 def edit_node(request: Request, node_id: int, body: NodeIn):
-    return _change(request, lambda s: manage.save_node(s, request.app.state.cfg, body, node_id),
+    return _change(request, "node_changed", lambda s: manage.save_node(s, request.app.state.cfg, body, node_id),
                    lambda n: f"修改节点“{n.name}”")
 
 
 @router.delete("/nodes/{node_id}")
 def delete_node(request: Request, node_id: int, confirm: bool = False):
-    return _change(request, lambda s: manage.delete_node(s, node_id, confirm), lambda n: f"删除节点“{n.name}”")
+    return _change(request, "node_deleted", lambda s: manage.delete_node(s, node_id, confirm), lambda n: f"删除节点“{n.name}”")
 
 
 class LineIn(BaseModel):
@@ -119,43 +156,62 @@ class LineIn(BaseModel):
 
 @router.put("/nodes/{node_id}/line")
 def line(request: Request, node_id: int, body: LineIn, confirm: bool = False):
-    return _change(request, lambda s: manage.set_line(s, node_id, body.enabled, confirm),
+    return _change(request, "line_changed", lambda s: manage.set_line(s, node_id, body.enabled, confirm),
                    lambda n: f"{'开通' if body.enabled else '关闭'}线路“{n.name}”")
 
 
 # ---------- ports ----------
 @router.post("/ports")
 def add_port(request: Request, body: PortIn):
-    return _change(request, lambda s: manage.save_port(s, request.app.state.cfg, body),
+    return _change(request, "port_added", lambda s: manage.save_port(s, request.app.state.cfg, body),
                    lambda p: f"新增端口“{p.alias}”")
 
 
 @router.put("/ports/{port_id}")
 def edit_port(request: Request, port_id: int, body: PortIn):
-    return _change(request, lambda s: manage.save_port(s, request.app.state.cfg, body, port_id),
+    return _change(request, "port_changed", lambda s: manage.save_port(s, request.app.state.cfg, body, port_id),
                    lambda p: f"修改端口“{p.alias}”")
 
 
 @router.delete("/ports/{port_id}")
 def delete_port(request: Request, port_id: int, confirm: bool = False):
-    return _change(request, lambda s: manage.delete_port(s, port_id, confirm), lambda p: f"删除端口“{p.alias}”")
+    return _change(request, "port_deleted", lambda s: manage.delete_port(s, port_id, confirm), lambda p: f"删除端口“{p.alias}”")
 
 
 # ---------- users ----------
+def _rows(s: Session, users: list[User]) -> list[dict[str, Any]]:
+    """What the list shows. The number of queries does not depend on the number of users (F-66)."""
+    counts = {(uid, kind): n for uid, kind, n in s.execute(
+        select(Grant.user_id, Grant.kind, func.count()).where(Grant.active, Grant.user_id.in_([u.id for u in users]))
+        .group_by(Grant.user_id, Grant.kind))}
+    now = utcnow()
+    return [{"id": u.id, "username": u.username, "display_name": u.display_name, "status": user_status(u, now),
+             "used_bytes": u.period_up + u.period_down, "quota_bytes": u.quota_bytes, "expires_at": u.expires_at,
+             "port_count": counts.get((u.id, "port"), 0), "line_count": counts.get((u.id, "line"), 0)} for u in users]
+
+
+NORMAL = (User.deleted_at.is_(None), User.kind == "normal")
+
+
+@router.get("/users-summary")
+def users_summary(request: Request):
+    with request.app.state.db.read() as s:
+        by_status = dict(s.execute(select(User.status, func.count()).where(*NORMAL).group_by(User.status)).all())
+        grants = dict(s.execute(select(Grant.kind, func.count()).join(User, User.id == Grant.user_id).where(Grant.active, *NORMAL)
+                                .group_by(Grant.kind)).all())
+        return {"total": sum(by_status.values()), "active": by_status.get("active", 0),
+                "port_grants": grants.get("port", 0), "line_grants": grants.get("line", 0)}
+
+
 @router.get("/users")
 def users(request: Request, q: str = "", page: int = 1):
     with request.app.state.db.read() as s:
         size = store.get(s, "ui.page_size")
-        where = (User.deleted_at.is_(None), User.kind == "normal", manage.search(q))
+        where = (*NORMAL, manage.search(q))
         total = s.scalar(select(func.count()).select_from(User).where(*where))
         rows = s.scalars(select(User).where(*where).order_by(User.username, User.id)
                          .limit(size).offset((max(1, page) - 1) * size)).all()
-        counts = dict(s.execute(select(Grant.user_id, func.count()).where(Grant.active, Grant.user_id.in_([u.id for u in rows]))
-                                .group_by(Grant.user_id)).all())
-        now = utcnow()
-        return {"total": total, "page_size": size, "users": [
-            {"id": u.id, "username": u.username, "display_name": u.display_name, "status": user_status(u, now),
-             "grants": counts.get(u.id, 0)} for u in rows]}
+        return {"total": total, "page_size": size, "users": _rows(s, rows)}
 
 
 @router.get("/users/{user_id}")
@@ -164,37 +220,48 @@ def one_user(request: Request, user_id: int):
         u = manage._get(s, User, user_id, "用户")
         grants = s.scalars(select(Grant).where(Grant.user_id == u.id, Grant.active).order_by(Grant.id)).all()
         base, note, links = store.get(s, "system.public_url"), None, {}
+        zone = ZoneInfo(store.get(s, "system.timezone"))
         try:
             links = {e.grant_id: {"name": e.name, "link": e.link} for e in subscription.entries(s, u)}
         except subscription.NotReady as e:
             note = str(e)
         if not base:
             note = note or "还没有填写面板公网地址"
-        return {"id": u.id, "username": u.username, "display_name": u.display_name, "enabled": u.enabled, "note": note,
+        return {**_rows(s, [u])[0], "enabled": u.enabled, "note": note, "has_password": u.password_hash is not None,
+                "created_at": u.created_at, "last_login_at": u.last_login_at,
+                "expires_local": u.expires_at.astimezone(zone).strftime("%Y-%m-%dT%H:%M") if u.expires_at else None,
+                "reset_mode": u.reset_mode, "reset_value": u.reset_value, "next_reset_at": u.next_reset_at,
+                "total_bytes": u.total_up + u.total_down,
                 "port_ids": [g.port_id for g in grants if g.kind == "port"],
                 "line_ids": [g.line_id for g in grants if g.kind == "line"],
                 "subscriptions": {f: subscription.url(base, u, f) for f in ("v2ray", "surge")} if base else {},
-                "grants": [{"id": g.id, "target": g.target_name, "kind": g.kind, **links.get(g.id, {})} for g in grants]}
+                "grants": [{"id": g.id, "target": g.target_name, "kind": g.kind, "total_bytes": g.total_up + g.total_down,
+                            **links.get(g.id, {})} for g in grants]}
 
 
 @router.post("/users")
 def add_user(request: Request, body: UserIn):
-    return _change(request, lambda s: manage.save_user(s, body), "新增用户")
+    return _change(request, "user_added", lambda s: manage.save_user(s, body), "新增用户")
 
 
 @router.put("/users/{user_id}")
 def edit_user(request: Request, user_id: int, body: UserIn):
-    return _change(request, lambda s: manage.save_user(s, body, user_id), "修改用户")
+    return _change(request, "user_changed", lambda s: manage.save_user(s, body, user_id), "修改用户")
 
 
 @router.delete("/users/{user_id}")
 def delete_user(request: Request, user_id: int):
-    return _change(request, lambda s: manage.delete_user(s, user_id), "删除用户")
+    return _change(request, "user_deleted", lambda s: manage.delete_user(s, user_id), "删除用户")
 
 
 @router.post("/users/{user_id}/token")
 def reset_token(request: Request, user_id: int):
-    return _change(request, lambda s: manage.reset_token(s, user_id), "重置订阅链接")
+    return _change(request, "subscription_reset", lambda s: manage.reset_token(s, user_id), "重置订阅链接")
+
+
+@router.post("/users/{user_id}/clear-usage")
+def clear_usage(request: Request, user_id: int):
+    return _change(request, "usage_cleared", lambda s: manage.clear_usage(s, user_id), "清零流量")
 
 
 class UuidIn(BaseModel):
@@ -203,13 +270,62 @@ class UuidIn(BaseModel):
 
 @router.post("/grants/{grant_id}/uuid")
 def new_uuid(request: Request, grant_id: int, body: UuidIn):
-    return _change(request, lambda s: manage.new_uuid(s, grant_id, body.uuid), "更换 UUID")
+    return _change(request, "uuid_changed", lambda s: manage.new_uuid(s, grant_id, body.uuid), "更换 UUID")
+
+
+# ---------- usage ----------
+@router.get("/usage")
+def usage(request: Request):
+    """Totals since the beginning. Ports and nodes are counted on the wire, users by content, so they never agree (F-91)."""
+    with request.app.state.db.read() as s:
+        counters = {(c.dimension, c.object_id): c for c in s.scalars(select(TrafficCounter))}
+        rules = dict(s.execute(select(Rule.port_id, func.count()).where(Rule.port_id.is_not(None)).group_by(Rule.port_id)).all())
+        pools = {p.id: p.name for p in s.scalars(select(Pool))}
+        nodes = {n.id: n for n in s.scalars(select(Node))}
+
+        def line(dimension, i, **more):
+            c = counters.get((dimension, i))
+            return {"id": i, "up": c.total_up if c else 0, "down": c.total_down if c else 0, **more}
+
+        def outlet(p):
+            if p.outlet_type == "block":
+                return "阻断"
+            return nodes[p.outlet_node_id].name if p.outlet_type == "node" else pools.get(p.outlet_pool_id, "")
+        ports = [line("port", p.id, port=p.port, name=p.alias, deleted=p.deleted_at is not None, rules=rules.get(p.id, 0),
+                      outlet=outlet(p)) for p in s.scalars(select(Port).order_by(Port.port, Port.id))
+                 if p.deleted_at is None or ("port", p.id) in counters]
+        if ("port", traffic.IX_ENTRY) in counters:
+            ports.append(line("port", traffic.IX_ENTRY, port=store.get(s, "entry.ix_port"), name="IX 共享入口", deleted=False,
+                              rules=0, outlet="按线路"))
+        people = s.scalars(select(User).where((User.deleted_at.is_(None)) | (User.total_up + User.total_down > 0))
+                           .order_by((User.total_up + User.total_down).desc(), User.id).limit(200)).all()
+        since = [c.since for c in counters.values()]
+        return {"since": min(since) if since else None, "updated_at": request.app.state.applier.settled_at, "ports": ports,
+                "nodes": [line("node", n.id, name=n.name, deleted=n.deleted_at is not None) for n in nodes.values()
+                          if n.deleted_at is None or ("node", n.id) in counters],
+                "users": [{"id": u.id, "name": u.display_name, "username": u.username, "deleted": u.deleted_at is not None,
+                           "up": u.total_up, "down": u.total_down, "period": u.period_up + u.period_down} for u in people]}
+
+
+@router.get("/usage/users/{user_id}")
+def usage_of_user(request: Request, user_id: int):
+    """By port and line; grants that were revoked and given again are added up."""
+    with request.app.state.db.read() as s:
+        rows: dict[tuple, dict[str, Any]] = defaultdict(lambda: {"up": 0, "down": 0, "active": False})
+        for g in s.scalars(select(Grant).where(Grant.user_id == user_id).order_by(Grant.id)):
+            r = rows[g.kind, g.port_id or g.line_id or g.target_name]
+            r |= {"kind": g.kind, "name": g.target_name, "up": r["up"] + g.total_up, "down": r["down"] + g.total_down,
+                  "active": r["active"] or g.active}
+        return {"grants": sorted(rows.values(), key=lambda r: -(r["up"] + r["down"]))}
 
 
 # ---------- applying and versions ----------
 @router.post("/apply", status_code=202)
 def apply(request: Request):
-    return {"applied": "restart", "job": request.app.state.applier.apply()}
+    job_id = request.app.state.applier.apply(request.state.actor.name)
+    with request.app.state.db.write() as s:
+        audit.record(s, request.state.actor, "apply_requested", job=job_id)
+    return {"applied": "restart", "job": job_id}
 
 
 @router.get("/jobs/{job_id}")
@@ -243,4 +359,4 @@ def restore(request: Request, revision_id: int, confirm: bool = False):
             names = "、".join(dict.fromkeys(f"{'端口' if g.kind == 'port' else '线路'}“{g.target_name}”" for g in lost))
             raise ApiError(409, "confirm_needed", f"恢复后 {names} 将不可用，会解除 {len(lost)} 条授权")
         manage.revoke(lost, f"恢复到版本 {revision_id}，目标不存在")
-    return _change(request, work, f"恢复到版本 {revision_id}")
+    return _change(request, "version_restored", work, f"恢复到版本 {revision_id}")

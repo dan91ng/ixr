@@ -10,7 +10,8 @@ from ixr.settings.registry import SettingError
 from ixr.xray.runtime import XrayError
 
 log = logging.getLogger("ixr")
-MESSAGES = {404: ("not_found", "没有找到"), 405: ("method_not_allowed", "不支持这种请求方式")}
+MESSAGES = {404: ("not_found", "没有找到"), 413: ("too_large", "提交的内容太大"),
+            405: ("method_not_allowed", "不支持这种请求方式")}
 
 
 class ApiError(Exception):

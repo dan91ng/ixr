@@ -121,7 +121,7 @@ def roll_back(s: Session) -> bool:
         same = select(Grant.id).where(Grant.active, Grant.user_id == g.user_id, Grant.port_id.is_(g.port_id),
                                       Grant.line_id.is_(g.line_id))
         if s.get_one(User, g.user_id).deleted_at is None and s.scalar(same) is None:
-            g.active, g.revoked_at, g.revoke_reason, g.revoke_revision_id = True, None, None, None
+            g.active, g.revoked_at, g.revoke_reason, g.revoke_revision_id, g.quiet_rounds = True, None, None, None, 0
             s.flush()
     for r in undone:
         r.state = "rolled_back"

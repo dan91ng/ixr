@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime
 
 import pytest
-from ixr import door
+from conftest import sign_in
 from ixr.app import create_app
 from ixr.db import lifecycle
 from ixr.db.models import Rule, User
@@ -28,12 +28,11 @@ def landing(tmp_path_factory):
 
 
 class Panel:
-    def __init__(self, client, cfg, service, password):
+    def __init__(self, client, cfg, service, admin):
         self.http, self.cfg, self.service = client, cfg, service
-        client.post("/enter", data={"password": password})
         until(service.pid)
         until(lambda: not (cfg.storage.data_dir / "apply.pending").exists())
-        client.headers["X-CSRF-Token"] = client.get("/api/admin/overview").json()["csrf"]
+        sign_in(client, admin)
 
     def __call__(self, method, path, body=None, status=200, stage="done"):
         """Sends a request; if that starts a job, waits for its end."""
@@ -51,6 +50,9 @@ class Panel:
     def overview(self):
         return self("GET", "/overview")
 
+    def tick(self):
+        self.http.app.app.app.state.applier.tick()
+
     def links(self, user_id):
         url = self("GET", f"/users/{user_id}")["subscriptions"]["v2ray"]
         r = self.http.get(url.removeprefix("https://panel.example.com"))
@@ -59,21 +61,18 @@ class Panel:
 
 
 @pytest.fixture
-def panel(cfg, db, tmp_path):
+def panel(cfg, db, admin, tmp_path):
     with db.write() as s:  # plain http: the fake nodes' servers answer the latency probe themselves
         store.put(s, {"route.probe_url": "http://probe.example.com/generate_204", "route.probe_interval": 10,
                       # Not the default range: the installation test may be running on the same machine.
                       "entry.probe_port_first": 23200, "entry.probe_port_last": 23999,
                       "security.subscription_per_minute": 600}, "test")
-    f = tmp_path / "door"
-    password = door.create(f)
     cfg = cfg.model_copy(update={
-        "panel": cfg.panel.model_copy(update={"access_password_file": f}),
         "xray": cfg.xray.model_copy(update={"binary": XRAY, "api": f"127.0.0.1:{free_port()}"})})
     service = XrayProcess(cfg.xray.config, tmp_path / "relay.log")
     try:
         with TestClient(create_app(cfg, service), client=("127.0.0.1", 5), base_url="http://panel") as c:
-            yield Panel(c, cfg, service, password)
+            yield Panel(c, cfg, service, admin)
     finally:
         service.stop()
 
@@ -191,9 +190,59 @@ def test_expired_users_are_removed_by_the_regular_check(ready, clients, db):
     assert c.go("bob | IX | 节点 2") == "node2"
     with db.write() as s:
         s.get_one(User, ready.bob).expires_at = datetime.now(UTC)
-    ready.http.app.app.app.app.state.applier.check_users()
+    ready.tick()
     assert c.go("bob | IX | 节点 2") == "blocked"
 
+
+def test_quota_from_traffic_to_block_and_back(ready, clients, landing):
+    """Spec 8.7: used up, cleared, Xray restarted: billed exactly once, the process number changes only for the restart."""
+    pid, name, path = ready.service.pid(), "bob | IX | 节点 2", f"/users/{ready.bob}"
+    c = clients(ready.links(ready.bob))
+
+    def talk(n, size=50_000):
+        with c.open(name, timeout=5) as s:
+            for _ in range(n):
+                s.sendall(b"x" * size)
+                left = size
+                while left > 0:
+                    left -= len(s.recv(65536))
+
+    def used():
+        return ready("GET", path)["used_bytes"]
+    ready("PUT", path, {"username": "bob", "quota_bytes": 1_000_000})
+    talk(3)
+    ready.tick()
+    first = used()
+    assert 300_000 <= first < 310_000 and ready("GET", path)["status"] == "active"
+    ready.tick()
+    assert used() == first
+    talk(8)
+    ready.tick()
+    r = ready("GET", path)
+    assert r["used_bytes"] > 1_000_000 and r["status"] == "quota_exhausted" and c.go(name) == "blocked"
+    info = ready.http.get(ready("GET", f"/users/{ready.alice}")["subscriptions"]["surge"].removeprefix("https://panel.example.com"))
+    assert info.status_code == 200
+    # Clearing settles first, so nothing used before it is billed to the new period.
+    assert ready("POST", path + "/clear-usage")["applied"] == "users"
+    r = ready("GET", path)
+    assert r["used_bytes"] == 0 and r["status"] == "active" and r["total_bytes"] > 1_000_000
+    talk(1)
+    assert ready.service.pid() == pid
+    # A restart in between: what was used right before it is not lost, what comes after it is not billed twice.
+    ready("POST", "/ports", {"port": free_port(), "alias": "second"})
+    assert ready.service.pid() != pid and 100_000 <= used() < 105_000
+    before = used()
+    talk(1)
+    ready.tick()
+    assert 100_000 <= used() - before < 105_000
+    u = ready("GET", "/usage")
+    bob = next(x for x in u["users"] if x["username"] == "bob")
+    assert bob["up"] + bob["down"] == ready("GET", path)["total_bytes"] == sum(
+        g["up"] + g["down"] for g in ready("GET", f"/usage/users/{ready.bob}")["grants"])
+    node = next(x for x in u["nodes"] if x["name"] == "节点 2")
+    ix = next(x for x in u["ports"] if x["id"] == 0)
+    # Xray itself leaves out part of the large writes here, see docs/xray-findings.md.
+    assert min(node["up"] + node["down"], ix["up"] + ix["down"]) > 800_000 and u["updated_at"] and u["since"]
 
 def test_refused_change_leaves_everything_as_it_was(ready, clients, db):
     """A configuration Xray rejects, and one that passes the check but cannot start because a port is taken."""

@@ -24,6 +24,11 @@ py=$pkg/app/python; python=$py/bin/python3.13
 "$python" -m pip install -q --disable-pip-version-check --no-compile --only-binary :all: --require-hashes \
   -r "$root/backend/requirements.lock" --target "$pkg/app/site"
 cp -r "$root/backend" "$work/src"
+# The pages: compiled here, so the server needs no Node.js.
+mkdir "$work/frontend"; tar -C "$root/frontend" --exclude node_modules --exclude .stamp -cf - . | tar -C "$work/frontend" -xf -
+(cd "$work/frontend" && npm ci --silent --ignore-scripts --no-audit --no-fund --prefer-offline &&
+  npx vite build --logLevel warn --outDir "$work/src/ixr/web" --emptyOutDir)
+[ -f "$work/src/ixr/web/admin.html" ] && [ -f "$work/src/ixr/web/portal.html" ]
 "$python" -m pip install -q --disable-pip-version-check --no-compile --no-deps --target "$pkg/app/site" "$work/src"
 rm -rf "$pkg/app/site/bin"
 # The panel needs neither pip nor the windows, tests and headers of Python.

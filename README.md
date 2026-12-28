@@ -13,16 +13,21 @@
     bash tools/wsl_test.sh             # 单元测试和真实 Xray 的端到端测试
     bash tools/wsl_test.sh --install   # 另外打安装包，并测试安装、共存、卸载
 
-它需要：用户 `dev`、虚拟环境 `/home/dev/venv`、`/opt/xray-dev` 里的 Xray 程序和 geo 文件（SHA256 见 `docs/xray-findings.md`）、目录 `/opt/ixr-build`（放打包用的下载文件）。
+它需要：用户 `dev`、虚拟环境 `/home/dev/venv`、Node.js 20.19 以上和 npm、`/opt/xray-dev` 里的 Xray 程序和 geo 文件（SHA256 见 `docs/xray-findings.md`）、目录 `/opt/ixr-build`（放打包用的下载文件）。
 
 打安装包：`tools/build_release.sh <放下载文件的目录> <输出目录>`，缺少的 Xray 和 Python 会自动下载并核对 SHA256。
 包里带齐了 Python 3.13、依赖和 Xray，服务器上不下载、不编译。解压后：
 
-    ./install.sh [--coexist] [--public-url ...] [--entry-address ...] [--listen ...] [--trusted-proxy ... | --discover-proxy]
-    ./upgrade.sh                       # 升级已安装的 IXR，失败自动退回；配置不变
+    ./install.sh [--coexist] [--public-url ...] [--entry-address ...] [--admin 用户名] [--listen ...] [--trusted-proxy ... | --discover-proxy]
+    ./upgrade.sh                       # 升级已安装的 IXR，失败自动退回；Xray 不重启
     /opt/ixr/uninstall.sh [--purge]    # 默认保留数据库；--purge 连数据一起删除
 
-忘记临时访问密码：`/opt/ixr/bin/ixr door-password && chown ixr:ixr /etc/ixr/access-password && systemctl restart ixr-panel`。
+忘记管理员密码（会生成新密码并显示一次；加 `--username 名字` 可以同时改用户名）：
+
+    systemctl stop ixr-panel; runuser -u ixr -- /opt/ixr/bin/ixr admin-password; systemctl start ixr-panel
+
+页面在 `frontend/`（Vue 3 + TypeScript，两个入口：`admin.html` 后台、`portal.html` 用户页面），构建结果放进 `backend/ixr/web/`，不进 Git。
+单独构建：`cd frontend && npm ci --ignore-scripts && npm run build`。
 运行：复制 `deploy/server.example.toml` 并修改路径，然后
 
     ixr --config server.toml init     # 只在首次安装时

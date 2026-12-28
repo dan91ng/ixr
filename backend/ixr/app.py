@@ -1,18 +1,22 @@
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
-from ixr import api, door, errors, subscription
+from ixr import api, auth, errors, portal, subscription
 from ixr.config import ServerConfig
 from ixr.db import lifecycle
 from ixr.net import Gate
 from ixr.xray.apply import Applier
 from ixr.xray.runtime import Service
 
-WEB = Path(__file__).resolve().parent / "web"
+WEB = Path(__file__).resolve().parent / "web"  # built from frontend/, not part of the source
+# Addresses of the old system that people have bookmarked.
+OLD_PAGES = {"/admin.php": "/admin", "/users-admin.php": "/admin", "/ix-admin.php": "/admin", "/user.php": "/", "/index.php": "/"}
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
                                "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
@@ -28,7 +32,9 @@ class SecurityHeaders:
         async def add(message):
             if message["type"] == "http.response.start":
                 have = {k.lower() for k, _ in message["headers"]}
-                extra = HEADERS | ({} if scope["path"].startswith("/static/") else {"Cache-Control": "no-store"})
+                # The names of the static files change with their content.
+                static = scope["path"].startswith("/static/") and message["status"] == 200
+                extra = HEADERS | {"Cache-Control": "public, max-age=31536000, immutable" if static else "no-store"}
                 message["headers"] = [*message["headers"], *((k.lower().encode(), v.encode()) for k, v in extra.items()
                                                              if k.lower().encode() not in have)]
             await send(message)
@@ -52,8 +58,10 @@ def create_app(cfg: ServerConfig, service: Service | None = None):
     app = FastAPI(title="IXR", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.cfg = cfg
     app.state.sub_limit = subscription.RateLimit()
+    app.state.limiter, app.state.login_lock = auth.Limiter(), threading.Lock()
     errors.install(app)
-    app.include_router(subscription.router)
+    for r in (subscription.router, auth.router, api.router, portal.router):
+        app.include_router(r)
 
     @app.get("/api/health")
     def health(request: Request):
@@ -61,25 +69,15 @@ def create_app(cfg: ServerConfig, service: Service | None = None):
             s.execute(text("SELECT 1"))
         return {"status": "ok"}
 
-    inner = app
-    # Without the door there is no admin page and no admin interface at all: nothing may be reachable unprotected.
-    if cfg.panel.access_password_file:
-        app.include_router(api.router)
+    @app.get("/")
+    def portal_page():
+        return FileResponse(WEB / "portal.html", media_type="text/html; charset=utf-8")
 
-        @app.get("/")
-        def home():
-            return RedirectResponse("/admin", 302)
+    @app.get("/admin")
+    def admin_page():
+        return FileResponse(WEB / "admin.html", media_type="text/html; charset=utf-8")
 
-        @app.get("/admin")
-        def admin():
-            return FileResponse(WEB / "admin.html", media_type="text/html; charset=utf-8")
-
-        @app.get("/static/{name}")
-        def static(name: str):
-            if name not in ("admin.js", "style.css"):
-                raise errors.ApiError(404, "not_found", "没有找到")
-            return FileResponse(WEB / name, headers={"Cache-Control": "no-cache"})
-
-        inner = door.Door(app, door.load(cfg.panel.access_password_file), WEB / "style.css")
-
-    return Gate(SecurityHeaders(inner), cfg.panel)
+    for old, new in OLD_PAGES.items():
+        app.add_api_route(old, lambda new=new: RedirectResponse(new, 302), methods=["GET"], name=old)
+    app.mount("/static", StaticFiles(directory=WEB / "static", check_dir=False))
+    return Gate(SecurityHeaders(app), cfg.panel)
