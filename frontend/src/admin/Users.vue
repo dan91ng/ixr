@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { STATUS, bytes, remaining, time } from "../shared";
+import PageHead from "./PageHead.vue";
 import UserForm from "./UserForm.vue";
 import UserPanel from "./UserPanel.vue";
 import { call, useAction } from "./state";
@@ -27,8 +28,8 @@ onMounted(load);
 </script>
 
 <template>
-  <section class="hero"><h1>用户与配额</h1></section>
-  <section class="summary top-space">
+  <PageHead title="用户管理" hint="账号、流量额度、到期时间，以及能用哪些端口和线路" />
+  <section class="summary">
     <div class="metric"><span>用户总数</span><b>{{ summary?.total ?? "—" }}</b></div>
     <div class="metric"><span>正常用户</span><b>{{ summary?.active ?? "—" }}</b></div>
     <div class="metric"><span>IXR 端口授权次数</span><b>{{ summary?.port_grants ?? "—" }}</b></div>

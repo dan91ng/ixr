@@ -17,7 +17,7 @@ from ixr import clients
 GROUPS = {
     "system": "系统", "entry": "入口与连接地址", "route": "路由", "subscription": "订阅", "health": "健康检查",
     "stats": "统计与保留时间", "security": "安全", "backup": "备份", "ui": "界面",
-    "notify": "通知",
+    "notify": "消息通知",
 }
 
 

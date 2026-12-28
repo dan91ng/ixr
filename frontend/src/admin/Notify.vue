@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { time } from "../shared";
+import PageHead from "./PageHead.vue";
 import SettingInput from "./SettingInput.vue";
 import { app, call, change, say, shown, sure, typed, useAction } from "./state";
 
@@ -43,7 +44,7 @@ onMounted(() => bot.run(load, true));
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>Telegram 通知</h2><span class="hint">只发给你，不接收任何命令</span></div>
+    <PageHead title="消息通知" hint="通过 Telegram 只发给你，不接收任何命令" />
     <div v-if="state?.problem" class="card flash err" role="alert"><b>通知没有发出去：{{ state.problem }}。</b>会自动重试。</div>
     <div class="card">
       <h3>机器人</h3>

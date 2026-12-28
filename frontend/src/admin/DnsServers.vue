@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import DnsForm from "./DnsForm.vue";
+import PageHead from "./PageHead.vue";
 import { app, change, useAction } from "./state";
 
 const servers = computed(() => app.data!.dns);
@@ -15,7 +16,7 @@ const move = (i: number, by: number) => run(async () => {
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>DNS 服务器</h2><span class="hint">从上到下依次使用，前一个没有结果才用下一个。“接管 DNS”和查询策略在<a href="#/settings">系统设置</a>里</span></div>
+    <PageHead title="DNS 解析"><template #hint>从上到下依次使用，前一个没有结果才用下一个。“接管 DNS”和查询策略在<a href="#/settings">系统设置</a>里</template></PageHead>
     <div v-for="(d, i) in servers" :key="JSON.stringify(d)" class="card rule" :class="{ off: !d.enabled }">
       <DnsForm :dns="d">
         <button type="button" class="btn ghost compact" :disabled="busy || i === 0" :aria-label="`上移 ${d.address}`" @click="move(i, -1)">上移</button>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import TutorialForm from "./TutorialForm.vue";
+import PageHead from "./PageHead.vue";
 import { type FullTutorial, call, drafts, say, sure, useAction } from "./state";
 
 const data = ref<{ image_bytes: number; tutorials: FullTutorial[] } | null>(null);
@@ -36,7 +37,7 @@ onMounted(() => list.run(load));
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>使用教程</h2><span class="hint">显示在用户页面，按这里的顺序排列。保存后立即生效</span></div>
+    <PageHead title="使用教程" hint="显示在用户页面，按这里的顺序排列。保存后立即生效" />
     <div v-if="!data" class="card empty">{{ list.problem.value || "正在加载…" }}</div>
     <div v-else-if="!data.tutorials.length" class="card empty">还没有教程，用户页面不会显示教程这一栏。</div>
     <div v-for="(t, i) in data?.tutorials ?? []" :key="t.id" class="card rule" :class="{ off: !t.enabled && open !== t.id }">

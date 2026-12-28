@@ -22,9 +22,10 @@ PROBE = 23500 + 50 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
 SECONDS = 1000  # Playwright counts in milliseconds
 UID = "44444444-4444-4444-8444-444444444444"
 MENU = {
-    "线路总览": "dashboard", "流量统计": "usage", "统一出口管理": "outlets", "IXR 端口路由": "ports", "IXR 自动出口池": "pools",
-    "新增 IXR 端口": "add-port", "DNS 服务器": "dns", "用户与配额": "users", "使用教程": "tutorials", "系统设置": "settings",
-    "配置版本": "versions", "操作记录": "audit", "备份": "backups", "通知": "notify",
+    "总览": "dashboard", "流量统计": "usage", "出口节点": "outlets", "端口与分流": "ports", "自动选路": "pools",
+    "DNS 解析": "dns",
+    "用户管理": "users", "使用教程": "tutorials", "系统设置": "settings", "消息通知": "notify", "数据备份": "backups",
+    "配置历史": "versions", "操作日志": "audit",
 }
 expect.set_options(timeout=10 * SECONDS)
 
@@ -93,7 +94,14 @@ def admin(visit):
     return page
 
 
+def open_menu(page):
+    """On a phone it is folded away."""
+    if (fold := page.get_by_role("button", name="菜单")).is_visible():
+        fold.click()
+
+
 def go(page, name):
+    open_menu(page)
     page.get_by_role("navigation", name="主菜单").get_by_role("link", name=name, exact=True).click()
 
 
@@ -122,14 +130,18 @@ def test_sign_in_and_every_page(visit):
         for name, route in MENU.items():
             go(page, name)
             expect(page).to_have_url(re.compile(f"#/{route}$"))
-            expect(page.locator(".main h1, .main h2").first).to_be_visible()
+            expect(page.locator(".main h1")).to_have_text(name)
+            expect(page.locator(".side a.active")).to_have_text(name)
+            assert page.locator(".side").is_visible() == (size == 1280)
             page.wait_for_load_state("networkidle")
             fits(page)
             expect(page.locator(".main .problem, .main .err")).to_have_count(0)
+    open_menu(page)
     page.get_by_role("link", name="账号安全").click()
     expect(page.get_by_role("heading", name="两步验证")).to_be_visible()
+    open_menu(page)
     page.get_by_role("button", name="退出登录").click()
-    expect(page.get_by_role("heading", name="线路管理")).to_be_visible()
+    expect(page.get_by_role("heading", name="登录后台")).to_be_visible()
 
 
 def test_from_node_to_user(admin, visit, site):
@@ -138,7 +150,7 @@ def test_from_node_to_user(admin, visit, site):
         "id": spare["id"], "security": "auto", "network": "tcp", "header_type": "none", "host": "", "path": "", "tls": False,
         "sni": "", "alpn": [], "fingerprint": "", "cert_sha256": ""})
     # A node from a link, together with its line.
-    go(page, "统一出口管理")
+    go(page, "出口节点")
     page.get_by_label("vmess 链接", exact=True).fill(link)
     page.get_by_role("button", name="添加", exact=True).click()
     form = page.get_by_role("dialog", name="新增出口")
@@ -157,7 +169,9 @@ def test_from_node_to_user(admin, visit, site):
     expect(lines.nth(2)).to_contain_text("狮城专线")
     said(page, "已保存")
     # A port that does not look into the traffic.
-    go(page, "新增 IXR 端口")
+    go(page, "端口与分流")
+    page.get_by_role("link", name="新增端口").click()
+    expect(page.locator(".main h1")).to_have_text("新增端口")
     page.get_by_label("监听端口").fill(str(spare["free"]))
     page.get_by_label("导出别名").fill("备用口")
     page.get_by_label("流量嗅探").uncheck()
@@ -167,7 +181,7 @@ def test_from_node_to_user(admin, visit, site):
     expect(page).to_have_url(re.compile(r"#/ports/\d+$"))
     expect(page.get_by_label("流量嗅探")).not_to_be_checked()
     # Somebody who may use both.
-    go(page, "用户与配额")
+    go(page, "用户管理")
     page.get_by_label("用户名", exact=True).fill("carol")
     page.get_by_label("初始密码").fill(PASSWORD)
     page.locator("label.port", has_text="备用口").click()
@@ -190,7 +204,7 @@ def test_from_node_to_user(admin, visit, site):
     expect(portal.locator(".nodes h3")).to_have_text(["carol | IXR | 备用口", "carol | IX | 狮城专线"])
     expect(portal.locator(".nodes")).to_contain_text(UID)
     # Deleting the node says what else that does.
-    go(page, "统一出口管理")
+    go(page, "出口节点")
     row.get_by_role("button", name="删除").click()
     question = page.get_by_role("dialog", name="请确认")
     expect(question).to_contain_text("解除 1 条授权")
@@ -207,17 +221,17 @@ def test_from_node_to_user(admin, visit, site):
 
 def test_rules_and_pools(admin):
     page = admin
-    go(page, "IXR 自动出口池")
+    go(page, "自动选路")
     new = page.locator(".pool-grid .card").last
     new.get_by_label("池名称").fill("亚洲")
     new.get_by_label("自动包含关键词").fill("香港")
     expect(new.locator(".port.owned")).to_have_count(1)
     new.get_by_role("button", name="添加自动池").click()
     apply_now(page)
-    go(page, "IXR 端口路由")
+    go(page, "端口与分流")
     rule = page.locator(".card", has=page.get_by_role("heading", name="新增规则"))
     rule.get_by_label("规则名称").fill("聊天")
-    rule.get_by_label("出口", exact=True).select_option(label="亚洲（IXR 自动出口池）")
+    rule.get_by_label("出口", exact=True).select_option(label="亚洲（自动选路）")
     rule.get_by_label("域名匹配").fill("domain:chat.example.com")
     rule.get_by_role("button", name="添加规则并应用").click()
     apply_now(page)
@@ -264,12 +278,15 @@ def test_settings_records_and_two_step(admin, visit):
         card.get_by_label("验证码或恢复码").fill(second)
         card.get_by_role("button", name="停用").click()
         expect(page.get_by_role("button", name="启用两步验证")).to_be_visible()
-    go(page, "操作记录")
+    go(page, "操作日志")
     expect(page.locator(".main")).to_contain_text("两步验证")
 
 
 def test_charts_and_availability(admin, visit):
     page = admin
+    # The first page: the last 24 hours, and who used most today.
+    expect(page.get_by_role("img", name=re.compile("流量图")).locator("path.down")).to_have_count(24)
+    expect(page.locator(".ranking li")).to_have_count(2)
     go(page, "流量统计")
     chart = page.get_by_role("img", name=re.compile("流量图"))
     expect(chart).to_be_visible()
@@ -295,13 +312,17 @@ def test_charts_and_availability(admin, visit):
     assert page.locator(".ranking li").count() >= 3  # the deleted node of another test may be there: probes are traffic, too
     expect(page.locator(".chart-table tbody tr")).to_have_count(14)
 
-    go(page, "统一出口管理")
+    go(page, "出口节点")
     page.get_by_role("button", name="香港 01 的可用性记录").click()
     dialog = page.get_by_role("dialog", name="可用性记录：香港 01")
     dialog.get_by_role("button", name="现在测试").click()
     expect(dialog.locator("tbody .status-badge.ok").first).to_be_visible(timeout=40 * SECONDS)
     expect(dialog.locator(".metric").first).to_contain_text("100.0%")
     dialog.get_by_role("button", name="关闭").last.click()
+    go(page, "总览")  # each node hour by hour
+    hours = page.get_by_role("img", name="香港 01 最近 24 小时的可用情况").locator("i")
+    expect(hours).to_have_count(24)
+    expect(hours.last).to_have_class("ok")
 
     phone = visit("/", 375, 812, has_touch=True, is_mobile=True, device_scale_factor=2)
     sign_in(phone, "bobby")
@@ -327,7 +348,7 @@ def test_telegram_and_rules(admin):
     server = HTTPServer(("127.0.0.1", 0), Telegram)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        go(page, "通知")
+        go(page, "消息通知")
         page.get_by_label("Telegram 接口地址").fill(f"http://127.0.0.1:{server.server_address[1]}")
         page.get_by_label("接收会话").fill("4242")
         page.get_by_label("用户快到期").uncheck()

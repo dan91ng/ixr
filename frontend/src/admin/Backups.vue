@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { bytes, sleep, time } from "../shared";
+import PageHead from "./PageHead.vue";
 import SettingField from "./SettingField.vue";
 import { app, call, refresh, say, sure, useAction } from "./state";
 
@@ -31,7 +32,7 @@ onMounted(() => list.run(load));
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>备份</h2><button type="button" class="btn" :disabled="list.busy.value || !data?.ready" @click="now">{{ list.busy.value ? "请稍等…" : "立即备份" }}</button></div>
+    <PageHead title="数据备份"><button type="button" class="btn" :disabled="list.busy.value || !data?.ready" @click="now">{{ list.busy.value ? "请稍等…" : "立即备份" }}</button></PageHead>
     <div v-if="data?.problem" class="card flash err" role="alert">{{ data.problem }}</div>
     <div class="split">
       <div>

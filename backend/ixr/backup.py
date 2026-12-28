@@ -382,7 +382,7 @@ def prepare_restore(cfg: ServerConfig, file: Path, password: str) -> list[str]:
                 for x in s.scalars(select(StoredSecret)):
                     if secret.unseal(master, x.name.encode(), x.sealed) is None:
                         s.delete(x)
-                        notes.append("Telegram 机器人令牌是在另一台服务器上保存的，已移除，登录后请在“通知”里重新填写")
+                        notes.append("Telegram 机器人令牌是在另一台服务器上保存的，已移除，登录后请在“消息通知”里重新填写")
                 audit.record(s, Actor("system", "服务器命令"), "backup_restored", made_at=head.get("created_at"))
         finally:
             engine.dispose()

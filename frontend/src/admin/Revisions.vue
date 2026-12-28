@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { time } from "../shared";
+import PageHead from "./PageHead.vue";
 import { call, change, sure, useAction } from "./state";
 
 interface Revision { id: number; created_at: string; actor: string; summary: string; state: string }
@@ -18,7 +19,7 @@ onMounted(load);
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>配置版本</h2><span class="hint">节点、线路、端口和入口设置的每次修改都会留下一个版本；用户和授权不在版本里</span></div>
+    <PageHead title="配置历史" hint="节点、线路、端口和入口设置的每次修改都会留下一个版本，可以恢复；用户和授权不在版本里" />
     <div class="card flush"><div class="table-wrap">
       <table class="usage-table">
         <thead><tr><th>版本</th><th>时间</th><th>内容</th><th>操作人</th><th>状态</th><th>操作</th></tr></thead>

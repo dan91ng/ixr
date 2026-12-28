@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import History from "../History.vue";
 import { bytes, time } from "../shared";
+import PageHead from "./PageHead.vue";
 import UsageTable from "./UsageTable.vue";
 import { call, useAction } from "./state";
 
@@ -51,16 +52,16 @@ onMounted(load);
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>流量统计</h2><span class="hint">统计更新：{{ time(data?.updated_at ?? null) }} <button type="button" class="btn ghost compact" :disabled="busy" @click="load">刷新</button></span></div>
+    <PageHead title="流量统计" :hint="`更新于 ${time(data?.updated_at ?? null)}`"><button type="button" class="btn ghost" :disabled="busy" @click="load">刷新</button></PageHead>
     <div v-if="problem" class="card flash err" role="alert">{{ problem }}</div>
     <p v-if="!data && !problem" class="empty">正在加载…</p>
     <template v-if="data">
       <div class="summary">
         <div class="metric"><span>端口总流量</span><b>{{ bytes(sum(data.ports)) }}</b></div>
-        <div class="metric good"><span>最常用端口</span><b>{{ best }}</b></div>
+        <div class="metric"><span>最常用端口</span><b>{{ best }}</b></div>
         <div class="metric"><span>出口总流量</span><b>{{ bytes(sum(data.nodes)) }}</b></div>
         <div class="metric"><span>用户总流量</span><b>{{ bytes(sum(data.users)) }}</b></div>
-        <div class="metric warn"><span>计数开始</span><b class="small">{{ time(data.since) }}</b></div>
+        <div class="metric"><span>计数开始</span><b class="small">{{ time(data.since) }}</b></div>
       </div>
       <div class="card">
         <div class="section-head"><h3>流量走势和排行</h3><div class="actions chart-of">
@@ -69,17 +70,16 @@ onMounted(load);
         </div></div>
         <History :get="history" :about="about" :ranking="one ? '该用户各线路用量' : '用量最多'" />
       </div>
-      <div class="section-head top-space"><h3>累计总量</h3></div>
       <div class="card">
-        <div class="section-head"><h3>各端口流量统计</h3></div>
+        <div class="section-head"><h3>各端口累计流量</h3></div>
         <UsageTable first="监听端口" :more="['别名', '规则数', '默认出口']" :rows="ports" empty="还没有端口统计数据，产生流量后显示。" />
       </div>
       <div class="card">
-        <div class="section-head"><h3>各出口流量统计</h3></div>
+        <div class="section-head"><h3>各出口节点累计流量</h3></div>
         <UsageTable first="出口节点" :rows="data.nodes" empty="还没有出口统计数据，产生流量后显示。" />
       </div>
       <div class="card">
-        <div class="section-head"><h3>各用户流量统计</h3><span class="hint">点用户名查看各端口和线路的用量</span></div>
+        <div class="section-head"><h3>各用户累计流量</h3><span class="hint">点用户名查看各端口和线路的用量</span></div>
         <UsageTable first="用户" :more="['本周期已用']" :rows="users" empty="还没有用户。">
           <template #name="{ row }"><button type="button" class="link" :aria-expanded="open === row.id" @click="toggle(row.id)">{{ row.name }}</button></template>
           <template #after="{ row }">

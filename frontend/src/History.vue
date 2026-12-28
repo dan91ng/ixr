@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { onMounted, reactive, ref, watch } from "vue";
+import Ranking, { type Row } from "./Ranking.vue";
 import TrafficChart, { type Point } from "./TrafficChart.vue";
 import "./history.css";
 import { bytes, messageOf, session } from "./shared";
 
 // Usage in a span of time: the chart and who used most. `about` says of what, `get` asks the panel.
-interface Row { id: number; name: string; deleted: boolean; up: number; down: number; kind?: string }
 interface Data { unit: "hour" | "day" | "month"; points: Point[]; up: number; down: number; ranking: Row[] }
 const props = defineProps<{ get: (query: string) => Promise<Data>; about?: Record<string, string>; ranking: string; start?: string }>();
 
@@ -32,7 +32,6 @@ async function load() {
   }
 }
 function choose(r: string) { range.value = r; load(); }
-const most = computed(() => { const r = data.value?.ranking[0]; return r ? r.up + r.down : 1; });
 watch(() => JSON.stringify(props.about), load);
 onMounted(load);
 defineExpose({ load });
@@ -44,16 +43,13 @@ defineExpose({ load });
     <form v-if="range === 'custom'" class="dates" @submit.prevent="load">
       <label>从 <input v-model="dates.since" type="date" required :max="dates.until"></label><label>到 <input v-model="dates.until" type="date" required :max="day(0)"></label><button type="submit" :disabled="busy">查看</button>
     </form>
-    <p v-if="problem" class="history-problem" role="alert">{{ problem }}</p>
+    <p v-if="problem" class="problem" role="alert">{{ problem }}</p>
     <template v-if="data">
       <p class="sums"><b>{{ bytes(data.up + data.down) }}</b><span>下载 {{ bytes(data.down) }} · 上传 {{ bytes(data.up) }}</span></p>
       <TrafficChart :points="data.points" :unit="data.unit" />
       <template v-if="data.ranking.length">
         <h4>{{ ranking }}</h4>
-        <ol class="ranking"><li v-for="r in data.ranking" :key="r.id">
-          <span class="who">{{ r.kind ? (r.kind === "port" ? "IXR · " : "IX · ") : "" }}{{ r.name }}{{ r.deleted ? (r.kind ? "（已取消）" : "（已删除）") : "" }}</span>
-          <span class="track"><i :style="{ width: `${Math.max(1, ((r.up + r.down) / most) * 100)}%` }"></i></span><b>{{ bytes(r.up + r.down) }}</b>
-        </li></ol>
+        <Ranking :rows="data.ranking" />
       </template>
       <p v-else-if="!data.up && !data.down" class="none">这段时间没有流量。</p>
     </template>

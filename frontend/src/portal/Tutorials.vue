@@ -43,7 +43,7 @@ const short = (x: Tutorial) => (/android|安卓/i.test(x.platform + x.title) ? "
           <h3>{{ t.title }}</h3>
           <p v-if="parts.lead && 'pieces' in parts.lead"><Pieces :pieces="parts.lead.pieces" /></p>
           <div class="tutorial-actions">
-            <a v-for="(d, i) in t.downloads.filter((d) => safeUrl(d.url))" :key="d.url" class="btn" :class="i ? 'light' : 'primary'" :href="d.url" target="_blank" rel="noopener noreferrer">{{ d.label }}</a>
+            <a v-for="(d, i) in t.downloads.filter((d) => safeUrl(d.url))" :key="d.url" class="btn" :class="{ ghost: i }" :href="d.url" target="_blank" rel="noopener noreferrer">{{ d.label }}</a>
           </div>
         </div>
         <button v-if="parts.cover" type="button" class="picture" @click="enlarge(parts.cover)"><img :src="parts.cover.src" :alt="parts.cover.alt"></button>

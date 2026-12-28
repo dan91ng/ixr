@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { bytes } from "../shared";
+import PageHead from "./PageHead.vue";
 import PortForm from "./PortForm.vue";
 import Rules from "./Rules.vue";
 import SettingField from "./SettingField.vue";
@@ -22,7 +23,7 @@ const remove = () => run(async () => {
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>IXR 端口路由</h2><a class="btn ghost" href="#/add-port">新增端口</a></div>
+    <PageHead title="端口与分流" hint="用户从这些 IXR 端口接入，按规则决定走哪个出口"><a class="btn" href="#/add-port">新增端口</a></PageHead>
     <div class="tabs">
       <a v-for="x in ports" :key="x.id" class="tab" :class="{ active: !global && x.id === p.id }" :href="'#/ports/' + x.id">端口 {{ x.port }} <small>{{ x.alias }} · {{ count(x.id) }} 条规则</small></a>
       <a class="tab" :class="{ active: global }" href="#/ports/global">全局规则 <small>{{ count(null) }} 条</small></a>
@@ -46,7 +47,7 @@ const remove = () => run(async () => {
             <h3>用量和授权</h3>
             <div class="node-row"><span>授权用户</span><b>{{ p.grants }} 个</b></div>
             <div class="node-row"><span>累计流量</span><b>{{ bytes(p.traffic) }}</b></div>
-            <p class="hint">每个用户有自己的导入链接，在<a href="#/users">用户与配额</a>里展开用户查看。</p>
+            <p class="hint">每个用户有自己的导入链接，在<a href="#/users">用户管理</a>里展开用户查看。</p>
           </div>
           <div class="card"><h3>VMess 导出</h3><SettingField name="entry.ixr_address" title="默认连接地址" button="保存连接地址" /></div>
         </aside>

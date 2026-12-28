@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive } from "vue";
+import PageHead from "./PageHead.vue";
 import ServerInfo from "./ServerInfo.vue";
 import SettingInput from "./SettingInput.vue";
 import { app, change, load, shown, typed, useAction } from "./state";
@@ -19,7 +20,7 @@ const save = () => run(async () => {
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>系统设置</h2></div>
+    <PageHead title="系统设置" />
     <form @submit.prevent="save">
       <div v-for="g in groups" :key="g" class="card">
         <h3>{{ g }}</h3>

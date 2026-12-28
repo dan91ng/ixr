@@ -160,15 +160,24 @@ def _status(n: Node, st: NodeStatus | None) -> dict[str, Any] | None:
 
 def _tests(s: Session) -> dict[int, dict[str, Any]]:
     """Per node: the latest test, and how many of the last 24 hours worked. When everything failed at once does not count."""
+    now = utcnow()
     counted = {i: (n, ok) for i, n, ok in s.execute(
         select(NodeTest.node_id, func.count(), func.sum(NodeTest.ok)).where(
-            NodeTest.pool_id.is_(None), NodeTest.doubtful.is_(False), NodeTest.at > utcnow() - timedelta(days=1))
+            NodeTest.pool_id.is_(None), NodeTest.doubtful.is_(False), NodeTest.at > now - timedelta(days=1))
         .group_by(NodeTest.node_id))}
+    # The last 24 hours of the clock: which part of the tests worked, or nothing when there were none.
+    hours = [f"{now - timedelta(hours=h):%Y-%m-%d %H}" for h in range(23, -1, -1)]
+    hour = func.strftime("%Y-%m-%d %H", NodeTest.at)
+    hourly = {(i, h): ok / n for i, h, n, ok in s.execute(
+        select(NodeTest.node_id, hour, func.count(), func.sum(NodeTest.ok)).where(
+            NodeTest.pool_id.is_(None), NodeTest.doubtful.is_(False), NodeTest.at > now - timedelta(days=1))
+        .group_by(NodeTest.node_id, hour))}
     last = select(func.max(NodeTest.id)).where(NodeTest.pool_id.is_(None)).group_by(NodeTest.node_id)
     out = {}
     for t in s.scalars(select(NodeTest).where(NodeTest.id.in_(last))):
         n, ok = counted.get(t.node_id, (0, 0))
-        out[t.node_id] = {"ok": t.ok, "ms": t.ms, "at": t.at, "count": n, "rate": ok / n * 100 if n else None}
+        out[t.node_id] = {"ok": t.ok, "ms": t.ms, "at": t.at, "count": n, "rate": ok / n * 100 if n else None,
+                          "hours": [hourly.get((t.node_id, h)) for h in hours]}
     return out
 
 

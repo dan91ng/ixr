@@ -229,6 +229,7 @@ def test_measuring_through_the_nodes(ready, landing):
     assert all(t["tests"][0]["ok"] and t["tests"][0]["ms"] >= 1 and t["tests"][0]["pool"] is None for t in tests.values())
     first = next(x for x in ready.overview["nodes"] if x["id"] == ready.nodes[1])["test"]
     assert first["ok"] and first["rate"] == 100 and first["count"] >= 1
+    assert len(first["hours"]) == 24 and {x for x in first["hours"] if x is not None} == {1}
     # The DN42 pool has an address of its own: a DNS server, asked through each of its nodes. Neither needs a restart.
     pool = next(p for p in ready.overview["pools"] if p["name"] == "DN42")
     assert ready("PUT", f"/pools/{pool['id']}", {"name": "DN42", "keyword": "节点 3"})["job"]

@@ -1,0 +1,98 @@
+/* What both pages share: colours, type, and the parts they are made of. Black, white and grey; colour only means something. */
+:root {
+  --bg: #fff; --side: #f4f4f5; --text: #18181b; --muted: #62626b; --line: #e2e2e6; --edge: #c9c9cf;
+  --accent: #18181b; --on-accent: #fff; --soft: #efeff1; --quiet: #fafafa;
+  --ok: #157f3c; --warn: #a15c07; --bad: #c62828; --ok-bg: #edf7f0; --warn-bg: #fff7e6; --bad-bg: #fdf0f0;
+  --r: 6px; --mono: ui-monospace, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: -1px; }
+a { color: inherit; text-underline-offset: 3px; }
+b, strong { font-weight: 600; }
+p { margin: 0 0 10px; }
+h1, h2, h3, h4 { margin: 0; font-weight: 600; line-height: 1.4; }
+h1 { font-size: 22px; line-height: 1.3; }
+h2, h3 { font-size: 15px; }
+h4 { margin: 16px 0 10px; font-size: 14px; }
+input::placeholder, textarea::placeholder { color: var(--muted); }
+input[type="checkbox"] { width: 17px; height: 17px; flex: none; margin: 0; accent-color: var(--accent); }
+
+/* fields */
+.field { margin-bottom: 14px; }
+.field > label:first-child { display: block; margin-bottom: 5px; font-size: 13px; color: var(--muted); }
+.field > input, .field > select, .field > textarea, .line-form input, .search input, .link-row input, .download-row input, .line-row input, .node textarea {
+  width: 100%; min-width: 0; border: 1px solid var(--edge); border-radius: var(--r); padding: 8px 11px; background: var(--bg);
+}
+.field > input:read-only, .field > :disabled, .link-row input:read-only, .node textarea { background: var(--quiet); border-color: var(--line); }
+.field > :disabled { color: var(--muted); }
+
+/* buttons */
+.btn { display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--accent); border-radius: var(--r); padding: 7px 14px; background: var(--accent); color: var(--on-accent); font-weight: 600; line-height: 1.4; text-align: center; text-decoration: none; white-space: nowrap; }
+.btn:hover:not(:disabled) { background: #3f3f46; border-color: #3f3f46; }
+.btn.ghost { background: var(--soft); border-color: var(--soft); color: var(--text); }
+.btn.ghost:hover:not(:disabled) { background: #e2e2e6; border-color: #e2e2e6; }
+.btn.red { background: var(--bg); border-color: #ecc4c4; color: var(--bad); }
+.btn.red:hover:not(:disabled) { background: var(--bad-bg); border-color: var(--bad); }
+.btn.compact { padding: 4px 10px; font-size: 13px; }
+.link { border: 0; background: none; padding: 0; font-weight: 600; text-align: left; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; }
+.link:hover { text-decoration-color: currentColor; }
+
+/* boxes */
+.card { border: 1px solid var(--line); border-radius: var(--r); padding: 16px 18px; margin: 0 0 16px; background: var(--bg); }
+.card > h2, .card > h3 { margin-bottom: 14px; }
+.card > :last-child { margin-bottom: 0; }
+.card:not(.flush) > .section-head + * { margin-top: 14px; }
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.page-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px 20px; flex-wrap: wrap; margin-bottom: 18px; }
+.page-head p { margin: 2px 0 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.hint { color: var(--muted); font-size: 13px; }
+.empty { text-align: center; color: var(--muted); padding: 24px; }
+.empty:not(.card) { margin: 0; }
+.problem, .note { border-radius: var(--r); padding: 9px 12px; margin: 10px 0; background: var(--bad-bg); color: var(--bad); }
+.note { background: var(--warn-bg); color: var(--warn); }
+
+/* numbers side by side in one box */
+.summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1px; margin-bottom: 16px; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.metric { padding: 14px 18px; box-shadow: 0 0 0 1px var(--line); min-width: 0; }
+.metric span { display: block; color: var(--muted); font-size: 13px; }
+.metric b { display: block; font-size: 24px; line-height: 1.35; overflow-wrap: anywhere; }
+.metric b.small { font-size: 16px; line-height: 2; }
+.metric em { font-style: normal; font-size: 14px; font-weight: 400; color: var(--muted); }
+
+/* states: a dot and a word */
+.status-badge, .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; white-space: nowrap; color: var(--muted); }
+.status-badge::before, .status::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: currentColor; }
+.status-badge.on, .status-badge.ok, .status.active { color: var(--ok); }
+.status-badge.watching { color: var(--warn); }
+.status-badge.offline, .status.disabled, .status.expired, .status.quota_exhausted { color: var(--bad); }
+
+.links { display: grid; gap: 10px; margin: 14px 0; }
+.link-row { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.link-row b { overflow-wrap: anywhere; font-weight: 500; }
+
+/* signing in */
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 20px; background: var(--side); color: var(--muted); }
+.box { width: min(380px, 100%); padding: 30px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); }
+.box h1 { margin-bottom: 20px; }
+.box .brand { color: var(--muted); font-size: 13px; }
+.box .brand + h1 { margin-bottom: 4px; }
+.box h1 + .hint { margin: 0 0 20px; }
+.box .btn { width: 100%; padding: 9px; margin-top: 4px; }
+.box .foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 18px; color: var(--muted); font-size: 13px; }
+
+@media (max-width: 860px) {
+  input, select, textarea { font-size: 16px !important; } /* below that, phones zoom in on what is being typed */
+}
+@media (max-width: 620px) {
+  .link-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .link-row > b { grid-column: 1 / -1; }
+  .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metric { padding: 12px 14px; }
+  .metric b { font-size: 20px; }
+}

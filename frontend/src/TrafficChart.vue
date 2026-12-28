@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import "./history.css";
 import { bytes, session } from "./shared";
 
 // Download and upload over time, one column for each hour, day or month.

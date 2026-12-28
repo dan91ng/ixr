@@ -6,7 +6,7 @@ export interface Me { username: string; csrf: string; version: string; panel_nam
 export interface Node {
   id: number; name: string; enabled: boolean; address: string; port: number; network: string; tls: boolean; probe_port: number | null;
   line_id: number | null; line_name: string | null; line_order: number; grants: number; traffic: number; status: Status | null;
-  test: { ok: boolean; ms: number | null; at: string; count: number; rate: number | null } | null;
+  test: { ok: boolean; ms: number | null; at: string; count: number; rate: number | null; hours: (number | null)[] } | null;
 }
 export interface Status {
   state: "unknown" | "ok" | "watching" | "offline"; state_since: string | null; latency_ms: number | null; checked_at: string | null;
@@ -175,7 +175,7 @@ export function outletOf(value: string) {
 export function outletOptions(chosen: string, local: boolean) {
   const d = app.data!;
   const all = [
-    ...d.pools.map((x) => ({ value: `pool:${x.id}`, text: `${x.name}（IXR 自动出口池）` })),
+    ...d.pools.map((x) => ({ value: `pool:${x.id}`, text: `${x.name}（自动选路）` })),
     ...d.nodes.map((x) => ({ value: `node:${x.id}`, text: x.name + (x.enabled ? "" : "（已停用）") })),
     ...(local ? d.local_ips.map((x) => ({ value: `local_ip:${x}`, text: `Local IP ${x}（本机直出）` })) : []),
     { value: "block:", text: "阻断" },

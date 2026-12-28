@@ -4,6 +4,7 @@ import { copy, duration, time } from "../shared";
 import Lines from "./Lines.vue";
 import NodeForm from "./NodeForm.vue";
 import NodeTests from "./NodeTests.vue";
+import PageHead from "./PageHead.vue";
 import SettingField from "./SettingField.vue";
 import { type Node, STATE, app, call, change, inPool, measure, ms, say, setting, stateOf, useAction, useFreshState } from "./state";
 
@@ -45,23 +46,26 @@ const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
 </script>
 
 <template>
-  <section class="hero"><h1>统一出口管理</h1><p>监听端口 {{ setting("entry.ix_port") ?? "未设置" }} · 连接地址 {{ setting("entry.ix_address") ?? setting("entry.ixr_address") ?? "未设置" }}</p></section>
-  <div class="summary top-space">
+  <PageHead title="出口节点" hint="服务器通过这些节点访问外网">
+    <button type="button" class="btn ghost" :disabled="probing.busy.value || !d.nodes.length" @click="probe()">{{ probing.busy.value ? "正在测速…" : "全部测速" }}</button>
+    <button type="button" class="btn" @click="form = { node: {}, id: null, notes: [] }">手动新增</button>
+  </PageHead>
+  <div class="summary">
     <div class="metric"><span>全部出口</span><b>{{ d.nodes.length }}</b></div>
     <div class="metric"><span>IX 线路</span><b>{{ d.nodes.filter((n) => n.line_id).length }}</b></div>
     <div class="metric"><span>IXR 专用</span><b>{{ d.nodes.filter((n) => !n.line_id).length }}</b></div>
-    <div class="metric"><span>用户</span><b>{{ d.user_count }}</b></div>
-    <div class="metric"><span>监听端口</span><b>{{ setting("entry.ix_port") ?? "—" }}</b></div>
+    <div class="metric"><span>IX 连接地址</span><b class="small">{{ setting("entry.ix_address") ?? setting("entry.ixr_address") ?? "未设置" }}</b></div>
+    <div class="metric"><span>IX 监听端口</span><b>{{ setting("entry.ix_port") ?? "—" }}</b></div>
   </div>
   <div class="card">
-    <div class="section-head"><h3>新增出口节点</h3><button type="button" class="btn ghost" @click="form = { node: {}, id: null, notes: [] }">手动新增</button></div>
+    <div class="section-head"><h3>用链接快速添加</h3></div>
     <form class="line-form" @submit.prevent="importLink"><input v-model="link" required placeholder="在此粘贴 vmess:// 链接…" aria-label="vmess 链接"><button class="btn" :disabled="busy">添加</button></form>
     <div v-if="problem" class="problem" role="alert">{{ problem }}</div>
     <label class="check"><input v-model="line" type="checkbox" :disabled="!setting('entry.ix_port')"> 同时加入 IX 线路</label>
     <span v-if="!setting('entry.ix_port')" class="hint">（要先在下方填写监听端口）</span>
   </div>
   <div class="card flush">
-    <div class="section-head pad"><h3>全部出口节点</h3><div class="actions"><span class="hint">IXR 服务器到落地节点的配置，点“落地配置”修改</span><button type="button" class="btn" :disabled="probing.busy.value || !d.nodes.length" @click="probe()">{{ probing.busy.value ? "正在测速…" : "穿透测速" }}</button></div></div>
+    <div class="section-head pad"><h3>全部节点</h3><span class="hint">服务器到落地节点的配置，点“落地配置”修改</span></div>
     <div class="table-wrap">
       <table class="usage-table outlet-table">
         <thead><tr><th>出口名称</th><th>落地地址</th><th>状态</th><th>真实出口 IP</th><th>落地 UUID</th><th>IX 线路</th><th>操作</th></tr></thead>
@@ -69,7 +73,7 @@ const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
           <tr v-for="n in d.nodes" :key="n.id">
             <td><div class="user-identity"><button type="button" class="link" @click="edit(n)">{{ n.name }}</button><span class="wrap">{{ uses(n) || "未被使用" }}</span></div></td>
             <td><div class="user-identity"><b>{{ n.address }}:{{ n.port }}</b><span>vmess · {{ n.network }}{{ n.tls ? " + TLS" : "" }} · 探测端口 {{ n.probe_port ?? "—" }}</span><span v-if="n.status?.resolved_ip && n.status.resolved_ip !== n.address">解析为 {{ n.status.resolved_ip }}</span></div></td>
-            <td><div class="user-identity"><div><span class="status-badge" :class="stateOf(n)">{{ STATE[stateOf(n)] }}</span></div><span>TCP {{ ms(n.status?.latency_ms) }}</span>
+            <td><div class="user-identity"><span class="status-badge" :class="stateOf(n)">{{ STATE[stateOf(n)] }}</span><span>TCP {{ ms(n.status?.latency_ms) }}</span>
               <button type="button" class="link small" :class="{ bad: n.test && !n.test.ok }" :aria-label="n.name + ' 的可用性记录'" :title="n.test ? `最近一次测试 ${time(n.test.at)}` : ''" @click="history = n.id">{{ !n.test ? "可用性记录" : !n.test.ok ? "打不开测试地址" : n.test.rate == null ? "可用" : `可用 ${n.test.rate.toFixed(n.test.rate === 100 ? 0 : 1)}%` }}</button></div></td>
             <td>
               <div v-if="n.status?.exit_checked_at" class="user-identity">
@@ -85,7 +89,7 @@ const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
             </span></div></td>
             <td>{{ n.line_id ? `已开通${n.line_name ? `（${n.line_name}）` : ""} · ${n.grants} 个授权` : "未开通" }}</td>
             <td><div class="actions">
-              <button type="button" class="btn compact" :disabled="row.busy.value" @click="edit(n)">落地配置</button>
+              <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="edit(n)">落地配置</button>
               <button type="button" class="btn ghost compact" :disabled="probing.busy.value || !n.enabled" @click="probe(n)">测速</button>
               <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="copyLink(n)">复制落地链接</button>
               <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="setLine(n)">{{ n.line_id ? "关闭线路" : "开通线路" }}</button>

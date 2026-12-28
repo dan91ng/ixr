@@ -29,7 +29,7 @@ const remove = () => run(async () => {
 
 <template>
   <form @submit.prevent="save">
-    <div class="section-head"><h3>{{ p ? p.name : "新增 IXR 自动出口池" }}</h3><span class="hint">{{ members.length }} 个候选出口</span></div>
+    <div class="section-head"><h3>{{ p ? p.name : "新增自动池" }}</h3><span class="hint">{{ members.length }} 个候选出口</span></div>
     <p v-if="p" class="hint">{{ users ? "用于：" + users : "还没有端口或规则使用它" }}</p>
     <template v-if="p?.is_system">
       <p class="hint">系统自带，总是包含全部启用的节点。</p>

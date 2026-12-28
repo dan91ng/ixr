@@ -83,65 +83,45 @@ onMounted(load);
 </script>
 
 <template>
-  <div v-if="loading" class="login-page"><p class="loading">正在打开…</p></div>
+  <div v-if="loading" class="login-page"><p>正在打开…</p></div>
 
   <div v-else-if="!me" class="login-page">
     <form class="box" @submit.prevent="signIn">
       <div class="brand">IXR CLOUD</div>
       <h1>线路服务中心</h1>
-      <p>登录后查看流量、有效期和可用节点</p>
-      <div v-if="problem" class="error" role="alert">{{ problem }}</div>
+      <p class="hint">登录后查看流量、有效期和可用节点</p>
+      <div v-if="problem" class="problem" role="alert">{{ problem }}</div>
       <div class="field"><label for="u">用户名</label><input id="u" v-model="login.username" autocomplete="username" required autofocus></div>
       <div class="field"><label for="p">密码</label><input id="p" v-model="login.password" type="password" autocomplete="current-password" required></div>
-      <button class="submit" :disabled="busy">{{ busy ? "正在登录…" : "登录" }}</button>
+      <button class="btn" :disabled="busy">{{ busy ? "正在登录…" : "登录" }}</button>
       <div class="foot"><span>账号由管理员开通</span><a href="/admin">管理后台</a></div>
     </form>
   </div>
 
   <main v-else class="wrap">
-    <section class="hero">
-      <div class="top">
-        <div><div class="brand">{{ me.panel_name }}</div><h1>{{ me.display_name }}</h1><p>@{{ me.username }}</p></div>
-        <button class="logout" type="button" @click="signOut">退出登录</button>
-      </div>
-      <span class="status" :class="me.status">{{ STATUS[me.status] }}</span>
+    <header class="page-head">
+      <div><div class="brand">{{ me.panel_name }}</div><h1>{{ me.display_name }}</h1><p class="hint">@{{ me.username }}</p></div>
+      <div class="actions"><span class="status" :class="me.status">{{ STATUS[me.status] }}</span><button class="btn ghost" type="button" @click="signOut">退出登录</button></div>
+    </header>
+
+    <div v-if="problem" class="card notice" role="alert">{{ problem }}</div>
+    <section v-if="me.status !== 'active'" class="card notice" role="alert">
+      <h2>{{ STATUS[me.status] }}</h2><p>{{ BLOCKED[me.status] }}</p>
     </section>
 
-    <div v-if="problem" class="card notice blocked spaced" role="alert">{{ problem }}</div>
-    <section class="grid">
-      <div class="card metric"><span>已用流量</span><b>{{ bytes(me.used_bytes) }}</b></div>
-      <div class="card metric"><span>流量额度</span><b>{{ bytes(me.quota_bytes) }}</b></div>
-      <div class="card metric"><span>剩余流量</span><b>{{ remaining(me.used_bytes, me.quota_bytes) }}</b></div>
-      <div v-if="me.quota_bytes" class="card wide">
-        <div class="section-head"><h3>额度使用进度</h3><b>{{ percent.toFixed(1) }}%</b></div>
-        <div class="progress"><i :style="{ width: percent + '%' }"></i></div>
-        <p v-if="me.next_reset_at" class="hint">下次自动清零：{{ time(me.next_reset_at) }}</p>
-      </div>
-      <div class="card metric small"><span>到期时间</span><b>{{ time(me.expires_at, "长期有效") }}</b></div>
-      <div class="card metric small"><span>线路授权</span><b>IXR {{ me.port_count }} · IX {{ me.line_count }}</b></div>
-      <div class="card metric small"><span>最后登录</span><b>{{ time(me.last_login_at) }}</b></div>
+    <section class="card">
+      <div class="section-head"><h2>本期用量</h2><span v-if="me.next_reset_at" class="hint">{{ time(me.next_reset_at) }} 清零</span></div>
+      <div><span class="used">{{ bytes(me.used_bytes) }}</span> <span>/ {{ bytes(me.quota_bytes) }}</span></div>
+      <template v-if="me.quota_bytes">
+        <div class="progress" role="img" :aria-label="`已用 ${percent.toFixed(1)}%`"><i :style="{ width: percent + '%' }"></i></div>
+        <p class="hint">已用 {{ percent.toFixed(1) }}%</p>
+      </template>
     </section>
-
-    <section class="card spaced">
-      <div class="section-head"><h2>用量记录</h2><span class="hint">只有你自己能看到</span></div>
-      <History class="spaced" :get="history" ranking="各线路用量" start="7d" />
-    </section>
-
-    <section v-if="me.status !== 'active'" class="card notice blocked spaced" role="alert">
-      <h3>{{ STATUS[me.status] }}</h3><p>{{ BLOCKED[me.status] }}</p>
-    </section>
-
-    <section class="card account-card">
-      <div class="section-head"><h2>账户设置</h2><span class="hint">修改任何内容都需要输入当前密码</span></div>
-      <div v-if="saved.text" class="profile-message" :class="saved.ok ? 'success' : 'error'" role="status">{{ saved.text }}</div>
-      <form class="account-form" @submit.prevent="saveProfile">
-        <div class="field"><label for="dn">显示名称</label><input id="dn" v-model="profile.display_name" maxlength="64" required></div>
-        <div class="field"><label for="un">用户名</label><input id="un" :value="me.username" readonly></div>
-        <div class="field full"><label for="cp">当前密码</label><input id="cp" v-model="profile.current_password" type="password" autocomplete="current-password" required></div>
-        <div class="field"><label for="np">新密码</label><input id="np" v-model="profile.new_password" type="password" autocomplete="new-password" :placeholder="`留空则不修改，至少 ${me.password_min} 位`"></div>
-        <div class="field"><label for="rp">确认新密码</label><input id="rp" v-model="profile.confirm_password" type="password" autocomplete="new-password"></div>
-        <div class="full"><button class="btn save" :disabled="busy">保存账户设置</button></div>
-      </form>
+    <section class="summary">
+      <div class="metric"><span>剩余流量</span><b>{{ remaining(me.used_bytes, me.quota_bytes) }}</b></div>
+      <div class="metric"><span>到期时间</span><b>{{ time(me.expires_at, "长期有效") }}</b></div>
+      <div class="metric"><span>线路授权</span><b>IXR {{ me.port_count }} · IX {{ me.line_count }}</b></div>
+      <div class="metric"><span>最后登录</span><b>{{ time(me.last_login_at) }}</b></div>
     </section>
 
     <template v-if="me.status === 'active'">
@@ -153,10 +133,15 @@ onMounted(load);
         </div>
         <p v-else class="hint">管理员还没有填写面板公网地址，订阅链接暂时不可用。</p>
       </section>
+    </template>
 
-      <Tutorials v-if="me.tutorials.length" :items="me.tutorials" />
+    <section class="card">
+      <div class="section-head"><h2>用量记录</h2><span class="hint">只有你自己能看到</span></div>
+      <History :get="history" ranking="各线路用量" start="7d" />
+    </section>
 
-      <section class="card spaced">
+    <template v-if="me.status === 'active'">
+      <section class="card">
         <div class="section-head"><h2>可用节点</h2><span class="hint">{{ me.nodes.length }} 个</span></div>
         <p v-if="me.note" class="empty">{{ me.note }}</p>
         <p v-else-if="!me.nodes.length" class="empty">暂时没有分配节点，请联系管理员。</p>
@@ -169,6 +154,21 @@ onMounted(load);
           </article>
         </div>
       </section>
+
+      <Tutorials v-if="me.tutorials.length" :items="me.tutorials" />
     </template>
+
+    <section class="card">
+      <div class="section-head"><h2>账户设置</h2><span class="hint">修改任何内容都需要输入当前密码</span></div>
+      <div v-if="saved.text" class="profile-message" :class="saved.ok ? 'success' : 'error'" role="status">{{ saved.text }}</div>
+      <form class="account-form" @submit.prevent="saveProfile">
+        <div class="field"><label for="dn">显示名称</label><input id="dn" v-model="profile.display_name" maxlength="64" required></div>
+        <div class="field"><label for="un">用户名</label><input id="un" :value="me.username" readonly></div>
+        <div class="field full"><label for="cp">当前密码</label><input id="cp" v-model="profile.current_password" type="password" autocomplete="current-password" required></div>
+        <div class="field"><label for="np">新密码</label><input id="np" v-model="profile.new_password" type="password" autocomplete="new-password" :placeholder="`留空则不修改，至少 ${me.password_min} 位`"></div>
+        <div class="field"><label for="rp">确认新密码</label><input id="rp" v-model="profile.confirm_password" type="password" autocomplete="new-password"></div>
+        <div class="full"><button class="btn" :disabled="busy">保存账户设置</button></div>
+      </form>
+    </section>
   </main>
 </template>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { reactive } from "vue";
+import PageHead from "./PageHead.vue";
 import TwoStep from "./TwoStep.vue";
 import { app, call, say, useAction } from "./state";
 
@@ -14,6 +15,7 @@ const save = () => run(async () => {
 
 <template>
   <section class="section">
+    <PageHead title="账号安全" />
     <form class="card narrow" @submit.prevent="save">
       <h2>修改密码</h2>
       <input class="hidden" :value="app.me!.username" autocomplete="username" readonly tabindex="-1" aria-hidden="true">

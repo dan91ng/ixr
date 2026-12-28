@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { time } from "../shared";
+import PageHead from "./PageHead.vue";
 import { call, useAction } from "./state";
 
 interface Entry { id: number; at: string; actor: string; ip: string | null; action: string; target: string; success: boolean; lines: string[] }
@@ -26,7 +27,7 @@ onMounted(load);
 
 <template>
   <section class="section">
-    <div class="section-head"><h2>操作记录</h2><span class="hint">保留 {{ data?.days ?? 365 }} 天，不能修改或删除</span></div>
+    <PageHead title="操作日志" :hint="`保留 ${data?.days ?? 365} 天，不能修改或删除`" />
     <form class="card" @submit.prevent="find">
       <div class="grid four">
         <div class="field"><label for="a1">从哪天开始</label><input id="a1" v-model="typed.since" type="date"></div>

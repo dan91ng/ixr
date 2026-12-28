@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import PageHead from "./PageHead.vue";
 import PortForm from "./PortForm.vue";
 
 const show = (id: number | null) => { location.hash = `#/ports/${id ?? ""}`; };
 </script>
 
 <template>
-  <section class="section"><div class="card"><h2>新增 IXR 端口</h2><PortForm :port="null" @saved="show" /></div></section>
+  <section class="section"><PageHead title="新增端口"><a class="btn ghost" href="#/ports">返回</a></PageHead><div class="card"><PortForm :port="null" @saved="show" /></div></section>
 </template>
