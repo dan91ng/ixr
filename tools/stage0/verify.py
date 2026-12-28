@@ -490,7 +490,7 @@ def t7_unmatched():
 
 def main():
     make_cert()
-    net = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).with_name("fakenet.py")),
+    subprocess.Popen([sys.executable, str(pathlib.Path(__file__).with_name("fakenet.py")),
                             str(OUT / "net.log"), str(OUT / "ca.pem"), str(OUT / "key.pem")],
                            stdout=open(OUT / "fakenet.log", "w"), stderr=subprocess.STDOUT)
     wait_port(4433); wait_port(8080)

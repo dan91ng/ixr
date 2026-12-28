@@ -122,7 +122,7 @@ def test_upgrade_keeps_user_values(cfg, db, tmp_path):
     d = _next_version(tmp_path, """
     with op.batch_alter_table('nodes') as t:
         t.add_column(sa.Column('remark', sa.String(), nullable=False, server_default=''))
-    op.execute("INSERT INTO settings(key, value, updated_at, updated_by) VALUES ('new.key', '5', '2030-01-01 00:00:00', 'system')")
+    op.execute("INSERT INTO settings(key, value, updated_at, updated_by) VALUES ('new.key', '5', '2030-01-01', 'system')")
 """)
     with pytest.raises(DatabaseError, match="ixr upgrade"):
         lifecycle.open_database(cfg, d)
