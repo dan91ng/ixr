@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
 import Pieces from "./Pieces.vue";
+import "./tutorials.css";
 import { type Block, type Picture, type Tutorial, parse, safeUrl } from "./markdown";
 
-const props = defineProps<{ items: Tutorial[] }>();
+const props = defineProps<{ items: Tutorial[]; base?: string }>(); // base: where the pictures come from
 const chosen = ref(props.items[0].id);
 const large = ref<Picture | null>(null);
 const closer = ref<HTMLButtonElement | null>(null);
@@ -11,7 +12,7 @@ const closer = ref<HTMLButtonElement | null>(null);
 const t = computed(() => props.items.find((x) => x.id === chosen.value) ?? props.items[0]);
 // The first paragraph and the first picture form the header, like on the old page. A heading and its list become a fold-out.
 const parts = computed(() => {
-  const blocks = parse(t.value);
+  const blocks = parse(t.value, props.base);
   const lead = blocks[0]?.kind === "text" ? blocks.shift() : undefined;
   const cover = blocks[0]?.kind === "pictures" && blocks[0].pictures.length === 1 ? (blocks.shift() as { pictures: Picture[] }).pictures[0] : undefined;
   const body: (Block | { kind: "fold"; heading: Block; inside: Block })[] = [];

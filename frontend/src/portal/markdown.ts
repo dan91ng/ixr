@@ -21,7 +21,7 @@ export function inline(text: string): Piece[] {
   return out;
 }
 
-export function parse(t: Tutorial): Block[] {
+export function parse(t: Tutorial, base = "/api/portal"): Block[] {
   const out: Block[] = [];
   const list = (kind: "steps" | "list", item: Piece[]) => {
     const last = out[out.length - 1];
@@ -31,7 +31,7 @@ export function parse(t: Tutorial): Block[] {
   for (const line of t.body.split("\n").map((x) => x.trim()).filter(Boolean)) {
     let m: RegExpMatchArray | null;
     if ((m = line.match(/^!\[(.*?)\]\(image:([\w.-]+)\)$/))) {
-      const picture = { alt: m[1], src: `/api/portal/tutorials/${t.id}/images/${m[2]}` };
+      const picture = { alt: m[1], src: `${base}/tutorials/${t.id}/images/${m[2]}` };
       const last = out[out.length - 1];
       if (last?.kind === "pictures") last.pictures.push(picture);
       else out.push({ kind: "pictures", pictures: [picture] });

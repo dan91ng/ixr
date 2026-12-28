@@ -31,7 +31,7 @@ def landing(tmp_path_factory):
 class Panel:
     def __init__(self, client, cfg, service, admin):
         self.http, self.cfg, self.service = client, cfg, service
-        until(service.pid)
+        until(service.pid, 60)  # as long as the panel itself waits for Xray to check a file; it reads large lists for that
         until(lambda: not (cfg.storage.data_dir / "apply.pending").exists())
         sign_in(client, admin)
 

@@ -27,7 +27,7 @@ files=("$@"); [ $# -gt 0 ] || files=(tests/test_*.py)
 names=(); pids=(); bad=0
 start() { local name=$1; shift; "$@" >"$logs/$name" 2>&1 & pids+=($!); names+=("$name"); }
 for f in "${files[@]}"; do
-  n=$(basename "$f" .py); x=""; case $n in test_e2e) x="-n 5" ;; test_apply) x="-n 4" ;; test_app|test_auth) x="-n 3" ;; esac
+  n=$(basename "$f" .py); x=""; case $n in test_e2e) x="-n 5" ;; test_apply) x="-n 4" ;; test_app|test_auth|test_system) x="-n 3" ;; esac
   start "$n" su dev -c "XRAY_DIR=/opt/xray-dev ~/venv/bin/python -m pytest $x -q -p no:cacheprovider -c backend/pyproject.toml --rootdir . $f"
 done
 start vue-tsc su dev -c "cd frontend && npx vue-tsc --noEmit && echo passed: ' passed'"

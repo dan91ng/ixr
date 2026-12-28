@@ -1,6 +1,6 @@
 [project]
 name = "ixr"
-version = "1.0.0.dev6"
+version = "1.0.0.dev7"
 requires-python = ">=3.13"
 dependencies = [
   "fastapi==0.169.1",

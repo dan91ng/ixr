@@ -37,8 +37,9 @@ def me(request: Request):
             answer["note"] = "管理员还没有完成连接设置，节点暂时不可用。"
         if conf["system.public_url"]:
             answer["subscriptions"] = {f: subscription.url(conf["system.public_url"], u, f) for f in ("v2ray", "surge")}
+        shown = s.scalars(select(Tutorial).where(Tutorial.enabled).order_by(Tutorial.sort_order, Tutorial.id))
         answer["tutorials"] = [{"id": t.id, "title": t.title, "platform": t.platform, "body": t.body, "downloads": t.downloads}
-                               for t in s.scalars(select(Tutorial).where(Tutorial.enabled).order_by(Tutorial.sort_order))]
+                               for t in shown]
         return answer
 
 

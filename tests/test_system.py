@@ -18,7 +18,18 @@ import pytest
 from conftest import PASSWORD, ROOT, sign_in
 from ixr import audit, backup, manage, routing, secret, totp
 from ixr.app import create_app
-from ixr.db.models import Admin, AdminRecoveryCode, AuditLog, Backup, BackupKey, DnsServer, LoginSession, Pool
+from ixr.db.models import (
+    Admin,
+    AdminRecoveryCode,
+    AuditLog,
+    Backup,
+    BackupKey,
+    DnsServer,
+    LoginSession,
+    Pool,
+    Tutorial,
+    TutorialImage,
+)
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, UserIn
@@ -437,6 +448,84 @@ def test_restoring(cfg, db, admin, backups, tmp_path):
     assert content() == (["alice"], 0, 0)
     with TestClient(create_app(cfg), client=LOCAL) as c:
         assert login(c) == (200, None)
+
+
+# ---------- tutorials ----------
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(100)
+
+
+def test_tutorials(web, db, cfg):
+    """Written by the administrator, read by a user."""
+    with db.write() as s:
+        manage.save_user(s, UserIn(username="alice", password=PASSWORD))
+    assert web.other.post("/api/auth/login", json={"username": "alice", "password": PASSWORD}).status_code == 200
+
+    def seen():
+        return web.other.get("/api/portal/me").json()["tutorials"]
+
+    def put(status=200, **kw):
+        r = web.put(f"/api/admin/tutorials/{i}", json={"title": "iOS", "platform": "iOS 15+", "body": "text", **kw})
+        assert r.status_code == status, r.text
+        return r.json().get("error")
+    assert len(seen()) == 2
+    i = post(web, "/tutorials", title=" iOS ", platform="iOS 15+")["id"]
+    assert len(seen()) == 2 and put(422, body=" \n", enabled=True)["field"] == "body"  # hidden while it is empty
+    put(body="", enabled=False)
+
+    def upload(data, status=200):
+        return post(web, f"/tutorials/{i}/images", status, data=base64.b64encode(data).decode())
+    name = upload(PNG)["name"]
+    assert upload(PNG)["name"] != name
+    for wrong in (b"<svg xmlns='http://www.w3.org/2000/svg'/>", b"", b"RIFFxxxxWAVE", PNG + bytes(1 << 20)):
+        assert upload(wrong, 422)["error"]["field"] == "data"
+    post(web, f"/tutorials/{i}/images", 422, data="%%%")
+    post(web, "/tutorials/999/images", 404, data=base64.b64encode(PNG).decode())
+    text = f"Intro\r\n\r\n![a [b]](image:{name})\r\n1. **x**\r\n"
+    link = {"label": "App Store", "url": "https://apps.example.com/x?a=1"}
+    assert "nothing.png" in put(422, body=text + "![x](image:nothing.png)")["message"]
+    for url in ("javascript:alert(1)", "//example.com", "example.com", "https://", "https://a b", "https://u:p@example.com", "ftp://x.example"):
+        assert put(422, downloads=[{**link, "url": url}])["field"] == "downloads"
+    assert put(422, downloads=[{**link, "label": " "}])["field"] == "downloads" and put(422, title="x" * 65)["field"] == "title"
+    picture = f"/api/portal/tutorials/{i}/images/{name}"
+    assert web.other.get(picture).status_code == 404 and web.get(picture.replace("portal", "admin")).content == PNG
+    put(body=text, downloads=[link], enabled=True)
+    t = seen()[-1]
+    assert (t["title"], t["downloads"], t["body"]) == ("iOS", [link], text.replace("\r\n", "\n").strip())
+    r = web.other.get(picture)
+    assert r.content == PNG and r.headers["content-type"] == "image/png" and r.headers["x-content-type-options"] == "nosniff"
+
+    ids = [x["id"] for x in web.get("/api/admin/tutorials").json()["tutorials"]]
+    assert web.put("/api/admin/tutorials-order", json={"ids": ids[::-1]}).status_code == 200
+    assert [x["id"] for x in seen()] == ids[::-1]
+    assert web.put("/api/admin/tutorials-order", json={"ids": ids[1:]}).status_code == 409
+    used, spare = (x["name"] for x in web.get("/api/admin/tutorials").json()["tutorials"][0]["images"])
+    assert used == name and web.delete(f"/api/admin/tutorials/{i}/images/{used}").status_code == 409
+    assert web.delete(f"/api/admin/tutorials/{i}/images/{spare}").status_code == 200
+    put(body=text, downloads=[link], enabled=False)
+    assert i not in [x["id"] for x in seen()] and web.other.get(picture).status_code == 404
+    for x in ids:
+        assert web.delete(f"/api/admin/tutorials/{x}").status_code == 200
+    assert seen() == [] and web.delete(f"/api/admin/tutorials/{i}").status_code == 404 and put(404)
+    with db.read() as s:
+        assert s.scalars(select(TutorialImage.id)).all() == []
+    entries = web.get("/api/admin/audit").json()["entries"]
+    said = {e["action"]: "\n".join(e["lines"]) for e in reversed(entries)}
+    assert {"新增教程", "修改教程", "删除教程", "调整教程顺序", "上传教程图片", "删除教程图片"} <= said.keys()
+    assert "Intro" not in str(entries) and any("App Store https://apps.example.com" in x for e in entries for x in e["lines"])
+
+
+def test_tutorials_have_limits(web, db):
+    with db.write() as s:
+        i = s.scalar(select(Tutorial.id).limit(1))
+        s.add_all(TutorialImage(tutorial_id=i, name=f"{n}.png", mime="image/png", data=PNG) for n in range(20))
+        s.add_all(Tutorial(title="x", platform="x", body="x") for _ in range(48))
+    assert post(web, "/tutorials", 409, title="a", platform="b")["error"]["code"] == "too_many"
+    assert post(web, f"/tutorials/{i}/images", 409, data=base64.b64encode(PNG).decode())["error"]["code"] == "too_many"
+    # The texts that came with the panel can be saved as they are.
+    for t in web.get("/api/admin/tutorials").json()["tutorials"][-2:]:
+        body = {k: t[k] for k in ("title", "platform", "body", "downloads", "enabled")}
+        assert web.put(f"/api/admin/tutorials/{t['id']}", json=body).status_code == 200
+    assert "tutorial_changed" not in [a for a, _ in records(db)]
 
 
 # ---------- DNS servers ----------

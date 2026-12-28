@@ -27,6 +27,8 @@ export interface Overview {
   backup: { ready: boolean; last_at: string | null; problem: string | null };
   user_count: number; traffic: number; settings: Setting[];
 }
+export interface TutorialText { title: string; platform: string; body: string; downloads: { label: string; url: string }[]; enabled: boolean }
+export interface FullTutorial extends TutorialText { id: number; images: { name: string; size: number }[] }
 interface Question { title: string; text: string; buttons: { value: string; label: string; look?: string }[]; answer: (v: string) => void }
 
 export const app = reactive({
@@ -35,6 +37,9 @@ export const app = reactive({
   message: null as { text: string; bad: boolean } | null,
   question: null as Question | null,
 });
+
+// Tutorials with changes that are not saved yet, by number.
+export const drafts = reactive<Record<number, TutorialText>>({});
 
 export class Cancelled extends Error {}
 

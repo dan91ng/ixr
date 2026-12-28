@@ -71,44 +71,6 @@ button:disabled { opacity: .65; cursor: default; }
 .profile-message.success { background: #dcfce7; color: #166534; }
 .profile-message.error { background: #fee2e2; color: #991b1b; }
 
-.tutorial-card { margin-top: 18px; overflow: hidden; }
-.tutorial-tabs { display: flex; gap: 8px; margin: 16px 0 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
-.tutorial-tab { border: 0; background: transparent; color: var(--muted); font-weight: 900; padding: 11px 14px; border-radius: 13px 13px 0 0; white-space: nowrap; }
-.tutorial-tab.is-active { background: #eff6ff; color: #1d4ed8; box-shadow: inset 0 -2px 0 #2563eb; }
-.tutorial-panel { margin-top: 16px; }
-.tutorial-hero { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(280px, .9fr); gap: 18px; align-items: center; padding: 18px; border: 1px solid #e6edfb; border-radius: 20px; background: linear-gradient(135deg, #f8fbff, #eef2ff); }
-.tutorial-hero h3 { margin: 8px 0; font-size: 24px; }
-.tutorial-hero p { margin: 0; color: var(--muted); line-height: 1.7; }
-.tutorial-badge { display: inline-flex; border-radius: 999px; background: #dbeafe; color: #1e40af; padding: 6px 10px; font-size: 12px; font-weight: 900; }
-.tutorial-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
-.tutorial-actions .btn { text-decoration: none; }
-.tutorial-actions .primary { background: var(--blue); color: #fff; }
-.tutorial-actions .light { background: #fff; color: #1d4ed8; border: 1px solid #dbeafe; }
-.picture { display: block; width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
-.tutorial-hero img { display: block; width: 100%; max-height: 220px; object-fit: contain; }
-.tutorial-steps { counter-reset: step; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; list-style: none; padding: 0; margin: 16px 0 0; }
-.tutorial-steps li { position: relative; border: 1px solid var(--line); border-radius: 16px; padding: 15px 14px 14px 52px; min-height: 96px; color: var(--muted); font-size: 13px; line-height: 1.55; }
-.tutorial-steps li::before { counter-increment: step; content: counter(step); position: absolute; left: 14px; top: 15px; width: 26px; height: 26px; border-radius: 9px; background: #2563eb; color: #fff; display: grid; place-items: center; font-weight: 900; }
-.tutorial-steps b { color: var(--text); font-size: 15px; }
-.tutorial-shots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
-.tutorial-shots figure { margin: 0; border: 1px solid var(--line); border-radius: 16px; background: #fbfdff; padding: 10px; }
-.tutorial-shots img { display: block; width: 100%; height: 155px; object-fit: cover; object-position: top; border-radius: 12px; border: 1px solid #edf1f7; background: #fff; }
-.tutorial-shots figcaption { margin-top: 8px; color: var(--muted); font-size: 13px; text-align: center; }
-.tutorial-faq { margin-top: 16px; border: 1px solid var(--line); border-radius: 16px; background: #fbfdff; padding: 12px 14px; }
-.tutorial-faq summary { cursor: pointer; font-weight: 900; }
-.tutorial-faq ul { margin: 10px 0 0; padding-left: 20px; color: var(--muted); line-height: 1.7; }
-.tutorial-note { margin-top: 14px; color: #475569; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 14px; padding: 12px; }
-.tutorial-note b { color: var(--text); }
-.tutorial-lightbox { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; padding: 24px; background: #0f172ae6; }
-.tutorial-lightbox img { max-width: min(1120px, 96vw); max-height: 86vh; border-radius: 18px; background: #fff; }
-.tutorial-lightbox-close { position: fixed; right: 18px; top: 18px; border: 1px solid #ffffff40; border-radius: 999px; background: #ffffff18; color: #fff; width: 42px; height: 42px; font-size: 24px; line-height: 1; }
-.tutorial-lightbox-caption { position: fixed; left: 24px; right: 84px; bottom: 18px; color: #e2e8f0; font-size: 14px; text-align: center; }
-
-@media (max-width: 960px) {
-  .tutorial-hero, .tutorial-steps, .tutorial-shots { grid-template-columns: 1fr; }
-  .tutorial-steps li { min-height: 0; }
-  .tutorial-shots img { height: auto; max-height: 260px; object-fit: contain; }
-}
 @media (max-width: 760px) {
   .grid, .nodes, .account-form { grid-template-columns: minmax(0, 1fr); }
   .link-row { grid-template-columns: minmax(0, 1fr); }

@@ -12,6 +12,7 @@ from ixr.db.models import AuditLog, DnsServer, Grant, Line, Node, Pool, Port, Ru
 from ixr.settings.registry import SETTINGS
 
 SECRET = {"password_hash", "sub_token", "uuid"}
+LONG = {"body"}  # a whole text: that it changed is enough
 SECRET_PARAMS = {"id"}  # inside a node's params
 NOISE = {"id", "tag", "created_at", "updated_at", "password_version", "status", "deleted_at", "next_reset_at", "updated_by",
          "revoked_at", "revoke_revision_id", "quiet_rounds", "period_up", "period_down", "total_up", "total_down", "base_up",
@@ -48,8 +49,10 @@ def record(s: Session, actor: Actor, action: str, target: Any = None, *, success
 def _plain(field: str, value: Any) -> Any:
     if value is None:
         return None
-    if field in SECRET:
+    if field in SECRET | LONG:
         return CHANGED
+    if field == "downloads":
+        return [f"{x['label']} {x['url']}" for x in value]
     if field == "params":
         return {k: CHANGED if k in SECRET_PARAMS else v for k, v in value.items()}
     return value.isoformat() if isinstance(value, datetime) else value
@@ -114,6 +117,8 @@ ACTIONS = {
     "pool_added": "新增自动池", "pool_changed": "修改自动池", "pool_deleted": "删除自动池",
     "dns_added": "新增 DNS 服务器", "dns_changed": "修改 DNS 服务器", "dns_deleted": "删除 DNS 服务器",
     "dns_ordered": "调整 DNS 服务器顺序", "settings_changed": "修改设置",
+    "tutorial_added": "新增教程", "tutorial_changed": "修改教程", "tutorial_deleted": "删除教程",
+    "tutorials_ordered": "调整教程顺序", "tutorial_image_added": "上传教程图片", "tutorial_image_deleted": "删除教程图片",
     "apply_requested": "应用配置", "apply_failed": "应用配置失败", "version_restored": "恢复配置版本",
     "backup_password_set": "设置备份密码", "backup_password_changed": "更换备份密码", "backup_made": "生成备份",
     "backup_failed": "自动备份失败", "backup_downloaded": "下载备份", "backup_deleted": "删除备份",
