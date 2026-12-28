@@ -179,6 +179,8 @@ def test_users_change_without_disturbing_anyone(ready, clients):
         assert not bob_can(fresh)
         # Renaming touches neither Xray nor the connection; the new name shows up in the subscription.
         node = ready("GET", f"/nodes/{ready.nodes[1]}") | {"name": "Tokyo"}
+        parsed = ready("POST", "/nodes/parse", {"link": ready("GET", f"/nodes/{ready.nodes[1]}/link")["link"]})["node"]
+        assert parsed.items() <= (node | {"name": parsed["name"]}).items()
         assert ready("PUT", f"/nodes/{ready.nodes[1]}", node)["applied"] == "none"
         assert read_link(ready.links(ready.alice)[1])["ps"] == "alice | IX | Tokyo"
         assert ask(long) == "node1"

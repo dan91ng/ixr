@@ -131,13 +131,14 @@ systemctl restart ixr-panel.service; for _ in $(seq 40); do [ "$(code "$me")" !=
 "$pkg/uninstall.sh" --purge >/dev/null
 if [ -n "${3:-}" ]; then  # from the version that is really in use somewhere
   mkdir "$work/prev"; tar -xzf "$3" -C "$work/prev"; prev=$(echo "$work"/prev/ixr-*)
-  "$prev/install.sh" --coexist >/dev/null 2>&1 </dev/null; was=$(xray_pid)
+  had=$("$prev/install.sh" --coexist 2>/dev/null </dev/null | sed -n 's/^管理员密码.*）：//p'); was=$(xray_pid)
   "$pkg/upgrade.sh" >"$work/up" 2>&1 </dev/null; rc=$?
   [ $rc = 0 ] && [ "$(cat /opt/ixr/VERSION)" = "$(cat "$pkg/app/VERSION")" ] && [ "$(xray_pid)" = "$was" ] && [ ! -e /var/lib/ixr/apply.pending ]
   check "从 $(cat "$prev/app/VERSION") 升级，Xray 没有重启" $?; [ $rc = 0 ] || cat "$work/up"
   sign_in() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"username\":\"$1\",\"password\":\"$2\"}" http://127.0.0.1:13198/api/auth/admin/login; }
   password=$(sed -n 's/^已创建管理员 admin.*）：//p' "$work/up")
-  [ -n "$password" ] && [ "$(sign_in admin "$password")" = 200 ] && [ "$(sign_in admin wrong-one)" = 401 ]; check "升级时创建了管理员，可以登录" $?
+  if [ -n "$had" ]; then name="升级后原来的管理员和密码不变"; [ -z "$password" ]; same=$?; password=$had; else name="升级时创建了管理员，可以登录"; same=0; fi
+  [ $same = 0 ] && [ -n "$password" ] && [ "$(sign_in admin "$password")" = 200 ] && [ "$(sign_in admin wrong-one)" = 401 ]; check "$name" $?
   ! grep -q access_password /etc/ixr/server.toml && [ ! -e /etc/ixr/access-password ] && [ "$(stat -c '%U:%G %a' /etc/ixr/server.toml)" = "root:ixr 640" ]; check "升级后去掉了临时访问密码" $?
   systemctl restart ixr-panel.service; for _ in $(seq 40); do [ "$(code 127.0.0.1)" = 200 ] && break; sleep 0.25; done
   systemctl stop ixr-panel.service; new=$(runuser -u ixr -- /opt/ixr/bin/ixr admin-password --username boss 2>/dev/null); systemctl start ixr-panel.service

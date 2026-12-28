@@ -36,6 +36,18 @@ def test_import_keeps_the_name_and_round_trips():
     assert vmess.parse(built)[0] | {} == got | {"name": "a | b", "address": "relay.example.com", "port": 20001}
 
 
+def test_landing_link_carries_every_setting():
+    node = {"id": UID, "security": "aes-128-gcm", "network": "ws", "header_type": "none", "host": "h.example.com",
+            "path": "/p", "tls": True, "sni": "s.example.com", "alpn": ["h2", "http/1.1"], "fingerprint": "chrome",
+            "cert_sha256": "ab" * 32}
+    got, notes = vmess.parse(vmess.node_link("落地 1", "land.example.com", 443, node))
+    assert got == node | {"name": "落地 1", "address": "land.example.com", "port": 443} and notes == []
+    plain = node | {"network": "tcp", "header_type": "http", "tls": False,
+                    "sni": "", "alpn": [], "fingerprint": "", "cert_sha256": ""}
+    got, _ = vmess.parse(vmess.node_link("x", "land.example.com", 80, plain))
+    assert got == plain | {"name": "x", "address": "land.example.com", "port": 80}
+
+
 def test_import_accepts_urlsafe_and_unpadded():
     raw = link(ps="??>>~~").removeprefix("vmess://")
     assert vmess.parse(" vmess://" + raw.replace("+", "-").replace("/", "_").rstrip("=") + "\n")[0]["name"] == "??>>~~"

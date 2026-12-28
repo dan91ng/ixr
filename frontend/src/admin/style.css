@@ -65,6 +65,8 @@ h2, h3 { margin: 0; }
 .grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .field > label:first-child, .ports-title { display: block; font-size: 13px; font-weight: 800; color: #334155; margin-bottom: 6px; }
 .field { margin-bottom: 12px; }
+.field.span { grid-column: 1 / -1; }
+.usage-table .link, .usage-table .user-identity { white-space: nowrap; }
 .field > input, .field > select, .line-form input, .search input { width: 100%; border: 1px solid #d8deea; border-radius: 11px; padding: 10px 11px; background: #fff; }
 .field .hint { display: block; margin-top: 5px; }
 .field .btn { margin-top: 10px; }
@@ -95,6 +97,7 @@ h2, h3 { margin: 0; }
 .empty { text-align: center; color: var(--muted); padding: 24px; }
 .problem, .note { border-radius: 11px; padding: 10px 12px; margin: 10px 0; background: #fee2e2; color: #991b1b; font-weight: 700; }
 .note { background: #fffbeb; color: #92400e; }
+h4 { margin: 14px 0 10px; font-size: 15px; }
 .divider { height: 1px; background: #e5e7eb; margin: 18px 0; }
 
 .health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; margin-top: 14px; }

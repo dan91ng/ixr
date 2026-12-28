@@ -68,7 +68,7 @@ class World:
             assert json.loads(self.cfg.xray.config.read_bytes()) == want
             assert revisions.pending(s) == 0
             assert revisions.latest(s, "applied").snapshot == revisions.snapshot(s)
-        assert not self.a.marker.exists() and self.a.problem is None and self.a._healthy()
+        assert not self.a.marker.exists() and self.a.problem is None and self.a._healthy(), self.service.said()
         for i in want["inbounds"]:
             socket.create_connection(("127.0.0.1", i["port"]), 2).close()
         assert self.a.xray.users("ix") == {c["email"]: c["id"] for i in want["inbounds"] if i["tag"] == "ix"

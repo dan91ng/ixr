@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import signal
 import socket
 import socketserver
@@ -24,12 +25,26 @@ ENV = {"PATH": "/usr/bin:/bin", "XRAY_LOCATION_ASSET": str(XRAY_DIR)}
 OUTSIDE = "11.22.9.9"  # any public address: the landing nodes redirect it
 
 
+_claims = []
+
+
 def free_port() -> int:
+    """A port that stays ours even while nothing listens on it, as during a restart of Xray.
+
+    It is outside the range the system uses for outgoing connections, and outside the probe ports. The claim, a socket
+    name that ends with this process, keeps tests that run at the same time apart.
+    """
     while True:
-        with socket.socket() as s:
-            s.bind(("0.0.0.0", 0))
-            if (port := s.getsockname()[1]) > 33000:  # stay clear of the default range for probe ports
-                return port
+        port, claim = random.randrange(24000, 32000), socket.socket(socket.AF_UNIX)
+        try:
+            claim.bind(f"\0ixr-test-port-{port}")
+            with socket.socket() as s:
+                s.bind(("0.0.0.0", port))
+        except OSError:
+            claim.close()
+            continue
+        _claims.append(claim)
+        return port
 
 
 def wait_port(port: int, timeout: float = 10) -> None:
@@ -77,10 +92,15 @@ class PidFileService:
 
     def start(self) -> None:
         # Through a shell that exits at once, so the process belongs to nobody here and leaves no zombie.
-        out = subprocess.run(["/bin/sh", "-c", 'setsid "$0" run -c "$1" >/dev/null 2>&1 & echo $!', XRAY, self.config],
+        out = subprocess.run(["/bin/sh", "-c", 'setsid "$0" run -c "$1" >>"$2" 2>&1 & echo $!', XRAY, self.config,
+                              self.file.with_suffix(".log")],
                              env=ENV, capture_output=True, text=True, check=True).stdout
         self.file.write_text(out)
         self.starts += 1
+
+    def said(self) -> str:
+        log = self.file.with_suffix(".log")
+        return log.read_text()[-1500:] if log.exists() else ""
 
     def stop(self) -> None:
         if pid := self.pid():

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, reactive, ref } from "vue";
+import { copy } from "../shared";
 import NodeForm from "./NodeForm.vue";
 import SettingField from "./SettingField.vue";
-import { type Node, app, call, change, setting, sure, useAction } from "./state";
+import { type Node, app, call, change, say, setting, sure, useAction } from "./state";
 
 const d = computed(() => app.data!);
 const link = ref("");
@@ -16,7 +17,14 @@ const importLink = () => run(async () => {
   form.value = { node: r.node, id: null, notes: r.notes };
   link.value = "";
 }, true);
-const edit = (n: Node) => row.run(async () => { form.value = { node: await call("GET", `/nodes/${n.id}`), id: n.id, notes: [] }; });
+// UUIDs are fetched only when asked for.
+const uuids = reactive<Record<number, string>>({});
+const uuid = async (n: Node) => (await call("GET", `/nodes/${n.id}`)).id as string;
+const showUuid = (n: Node) => row.run(async () => { if (uuids[n.id]) delete uuids[n.id]; else uuids[n.id] = await uuid(n); });
+const copied = async (text: string, what: string) => { const ok = await copy(text); say(ok ? `已复制${what}` : "复制失败，请手动选择", !ok); };
+const copyUuid = (n: Node) => row.run(async () => copied(await uuid(n), `“${n.name}”的落地 UUID`));
+const copyLink = (n: Node) => row.run(async () => copied((await call("GET", `/nodes/${n.id}/link`)).link, `“${n.name}”的落地链接`));
+const edit = (n: Node) => row.run(async () => { delete uuids[n.id]; form.value = { node: await call("GET", `/nodes/${n.id}`), id: n.id, notes: [] }; });
 const setLine = (n: Node) => row.run(() => change("PUT", `/nodes/${n.id}/line`, { enabled: !n.line_id }));
 const remove = (n: Node) => row.run(async () => {
   await sure("删除出口", `确定删除出口“${n.name}”？`, "删除");
@@ -41,19 +49,24 @@ const remove = (n: Node) => row.run(async () => {
     <span v-if="!setting('entry.ix_port')" class="hint">（要先在下方填写监听端口）</span>
   </div>
   <div class="card flush">
-    <div class="section-head pad"><h3>全部出口节点</h3><span class="hint">IX 线路可以授权给用户</span></div>
+    <div class="section-head pad"><h3>全部出口节点</h3><span class="hint">IXR 服务器到落地节点的配置，点“落地配置”修改</span></div>
     <div class="table-wrap">
       <table class="usage-table">
-        <thead><tr><th>出口名称</th><th>落地地址</th><th>传输</th><th>状态</th><th>IX 线路</th><th>操作</th></tr></thead>
+        <thead><tr><th>出口名称</th><th>落地地址</th><th>落地 UUID</th><th>状态</th><th>IX 线路</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="n in d.nodes" :key="n.id">
             <td><button type="button" class="link" @click="edit(n)">{{ n.name }}</button></td>
-            <td>{{ n.address }}:{{ n.port }}</td><td>{{ n.network }}{{ n.tls ? " + TLS" : "" }}</td>
+            <td><div class="user-identity"><b>{{ n.address }}:{{ n.port }}</b><span>vmess · {{ n.network }}{{ n.tls ? " + TLS" : "" }} · 探测端口 {{ n.probe_port ?? "—" }}</span></div></td>
+            <td><div class="user-identity"><code>{{ uuids[n.id] ?? "••••••••" }}</code><span class="actions">
+              <button type="button" class="link" :disabled="row.busy.value" @click="showUuid(n)">{{ uuids[n.id] ? "隐藏" : "显示" }}</button>
+              <button type="button" class="link" :disabled="row.busy.value" @click="copyUuid(n)">复制</button>
+            </span></div></td>
             <td><span class="status-badge" :class="n.enabled ? 'on' : 'off'">{{ n.enabled ? "已启用" : "已停用" }}</span></td>
             <td>{{ n.line_id ? `已开通 · ${n.grants} 个授权` : "未开通" }}</td>
             <td><div class="actions">
+              <button type="button" class="btn compact" :disabled="row.busy.value" @click="edit(n)">落地配置</button>
+              <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="copyLink(n)">复制落地链接</button>
               <button type="button" class="btn ghost compact" :disabled="row.busy.value" @click="setLine(n)">{{ n.line_id ? "关闭线路" : "开通线路" }}</button>
-              <button type="button" class="btn compact" :disabled="row.busy.value" @click="edit(n)">编辑</button>
               <button type="button" class="btn red compact" :disabled="row.busy.value" @click="remove(n)">删除</button>
             </div></td>
           </tr>

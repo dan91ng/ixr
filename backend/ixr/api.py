@@ -133,6 +133,13 @@ def one_node(request: Request, node_id: int):
                 "probe_port": n.probe_port, **n.params}
 
 
+@router.get("/nodes/{node_id}/link")
+def node_link(request: Request, node_id: int):
+    with request.app.state.db.read() as s:
+        n = manage._get(s, Node, node_id, "节点")
+        return {"link": vmess.node_link(n.name, n.address, n.port, n.params)}
+
+
 @router.post("/nodes")
 def add_node(request: Request, body: NodeIn):
     return _change(request, "node_added", lambda s: manage.save_node(s, request.app.state.cfg, body),

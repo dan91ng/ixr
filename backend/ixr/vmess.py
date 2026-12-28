@@ -10,8 +10,19 @@ CIPHERS = ("auto", "aes-128-gcm", "chacha20-poly1305")
 
 def build(name: str, address: str, port: int, uid: str) -> str:
     """The relay's own entries are always plain VMess over TCP."""
-    body = {"v": "2", "ps": name, "add": address, "port": str(port), "id": uid, "aid": "0", "scy": "auto", "net": "tcp",
-            "type": "none", "host": "", "path": "", "tls": ""}
+    return _encode({"v": "2", "ps": name, "add": address, "port": str(port), "id": uid, "aid": "0", "scy": "auto", "net": "tcp",
+                    "type": "none", "host": "", "path": "", "tls": ""})
+
+
+def node_link(name: str, address: str, port: int, p: dict[str, Any]) -> str:
+    """The landing node itself, for the administrator only. "pcs" is Xray's own short name for the pinned certificate."""
+    return _encode({"v": "2", "ps": name, "add": address, "port": str(port), "id": p["id"], "aid": "0", "scy": p["security"],
+                    "net": p["network"], "type": p["header_type"], "host": p["host"], "path": p["path"],
+                    "tls": "tls" if p["tls"] else "", "sni": p["sni"], "alpn": ",".join(p["alpn"]), "fp": p["fingerprint"],
+                    **({"pcs": p["cert_sha256"]} if p["cert_sha256"] else {})})
+
+
+def _encode(body: dict[str, str]) -> str:
     return "vmess://" + base64.b64encode(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()).decode()
 
 
@@ -74,5 +85,5 @@ def parse(link: str) -> tuple[dict[str, Any], list[str]]:
         "name": get("ps") or f"{address}:{port}", "address": address, "port": port, "id": get("id"), "security": cipher,
         "network": network, "header_type": kind if network == "tcp" else "none", "host": get("host"), "path": get("path"),
         "tls": tls == "tls", "sni": get("sni"), "alpn": [x.strip() for x in get("alpn").split(",") if x.strip()],
-        "fingerprint": get("fp"), "cert_sha256": "",
+        "fingerprint": get("fp"), "cert_sha256": get("pcs"),
     }, notes
