@@ -1,0 +1,352 @@
+"""What an administrator can do to nodes, lines, ports, users and grants. Every function runs inside one transaction."""
+import re
+import secrets
+import uuid
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.orm import Session
+
+from ixr.config import ServerConfig
+from ixr.db.models import DnsServer, Grant, Line, Node, Pool, PoolMember, Port, Rule, User
+from ixr.db.types import utcnow
+from ixr.errors import ApiError
+from ixr.settings import store
+from ixr.settings.registry import host
+from ixr.vmess import CIPHERS, NETWORKS
+from ixr.xray.render import user_status
+
+
+class _In(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class NodeIn(_In):
+    name: str
+    address: str
+    port: int
+    id: str
+    security: str = "auto"
+    network: str = "tcp"
+    header_type: str = "none"
+    host: str = ""
+    path: str = ""
+    tls: bool = False
+    sni: str = ""
+    alpn: list[str] = []
+    fingerprint: str = ""
+    cert_sha256: str = ""
+    enabled: bool = True
+    probe_port: int | None = None
+
+
+class PortIn(_In):
+    port: int
+    alias: str
+    enabled: bool = True
+    outlet_type: str = "pool"
+    outlet_id: int | None = None  # empty with "pool": the system pool
+
+
+class UserIn(_In):
+    username: str
+    display_name: str = ""
+    enabled: bool = True
+    port_ids: list[int] | None = None  # empty: leave the grants of this kind alone
+    line_ids: list[int] | None = None
+
+
+def bad(field: str, message: str) -> ApiError:
+    return ApiError(422, "invalid_input", message, field)
+
+
+def visible_name(field: str, label: str, v: str) -> str:
+    v = v.strip()
+    if not 1 <= len(v) <= 64 or not v.isprintable():
+        raise bad(field, f"{label}：需要 1 到 64 个可见字符")
+    return v
+
+
+def _get(s: Session, model, i: int, label: str):
+    row = s.get(model, i)
+    if row is None or getattr(row, "deleted_at", None) is not None:
+        raise ApiError(404, "not_found", f"{label}已不存在")
+    return row
+
+
+# ---------- port numbers ----------
+def listening_ports(proc: Path = Path("/proc/net")) -> set[int]:
+    """TCP ports something on this machine listens on. Refuses to guess: unreadable means error (F-30)."""
+    found = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            for row in (proc / name).read_text().splitlines()[1:]:
+                cols = row.split()
+                if cols[3] == "0A":
+                    found.add(int(cols[1].rpartition(":")[2], 16))
+        except FileNotFoundError:
+            if name == "tcp":
+                raise ApiError(409, "ports_unknown", "无法确认本机端口占用情况，已拒绝") from None
+        except (OSError, ValueError, IndexError):
+            raise ApiError(409, "ports_unknown", "无法确认本机端口占用情况，已拒绝") from None
+    return found
+
+
+def taken_ports(s: Session, cfg: ServerConfig, *, but_port: int | None = None, but_node: int | None = None,
+                but_ix: bool = False) -> dict[int, str]:
+    """Port numbers the configuration already uses, with who uses them. The but_... arguments leave out the row being edited."""
+    conf = store.get_many(s, ["entry.ix_port", "entry.reserved_ports"])
+    taken = dict.fromkeys(conf["entry.reserved_ports"], "保留端口")
+    taken |= {cfg.panel.listen_port: "面板", int(cfg.xray.api.rpartition(":")[2]): "Xray 接口"}
+    for p in s.scalars(select(Port).where(Port.deleted_at.is_(None), Port.id != (but_port or 0))):
+        taken[p.port] = f"端口“{p.alias}”"
+    for n in s.scalars(select(Node).where(Node.deleted_at.is_(None), Node.probe_port.is_not(None), Node.id != (but_node or 0))):
+        taken[n.probe_port] = f"节点“{n.name}”的探测端口"
+    if conf["entry.ix_port"] and not but_ix:
+        taken[conf["entry.ix_port"]] = "IX 共享端口"
+    return taken
+
+
+def check_port(field: str, port: int, taken: dict[int, str], *, in_use_already: bool) -> None:
+    if not 1 <= port <= 65535:
+        raise bad(field, "端口必须在 1 到 65535 之间")
+    if port in taken:
+        raise ApiError(409, "port_conflict", f"端口 {port} 已被占用：{taken[port]}", field)
+    if not in_use_already and port in listening_ports():
+        raise ApiError(409, "port_conflict", f"端口 {port} 已被本机其他程序占用", field)
+
+
+# ---------- nodes ----------
+def _node_params(d: NodeIn) -> dict[str, Any]:
+    try:
+        uid = str(uuid.UUID(d.id.strip()))
+    except ValueError:
+        raise bad("id", "UUID 格式不对") from None
+    if d.security not in CIPHERS:
+        raise bad("security", "加密方式只能是 " + "、".join(CIPHERS))
+    if d.network not in NETWORKS:
+        raise bad("network", "传输方式只能是 " + "、".join(NETWORKS))
+    if d.header_type not in ("none", "http") or (d.header_type == "http" and d.network != "tcp"):
+        raise bad("header_type", "伪装类型只能是 none，或用于 tcp 的 http")
+    for f in ("host", "path", "sni"):
+        v = getattr(d, f)
+        if len(v) > 500 or not v.isprintable() or (f != "path" and re.search(r"\s", v)):
+            raise bad(f, "内容含有不允许的字符或太长")
+    if not re.fullmatch(r"[a-z0-9_]{0,40}", d.fingerprint):
+        raise bad("fingerprint", "TLS 指纹格式不对，例如 chrome")
+    if any(not re.fullmatch(r"[A-Za-z0-9./-]{1,20}", x) for x in d.alpn):
+        raise bad("alpn", "ALPN 格式不对，例如 h2")
+    hashes = [x for x in re.sub(r"[:\s]", "", d.cert_sha256).lower().split(",") if x]
+    if any(not re.fullmatch(r"[0-9a-f]{64}", x) for x in hashes):
+        raise bad("cert_sha256", "证书指纹必须是 SHA256，即 64 位十六进制")
+    if not d.tls and (hashes or d.sni or d.alpn or d.fingerprint):
+        raise bad("tls", "填写了 TLS 参数，但没有开启 TLS")
+    return {"id": uid, "security": d.security, "network": d.network, "header_type": d.header_type, "host": d.host.strip(),
+            "path": d.path.strip(), "tls": d.tls, "sni": d.sni.strip(), "alpn": d.alpn, "fingerprint": d.fingerprint,
+            "cert_sha256": ",".join(hashes)}
+
+
+def save_node(s: Session, cfg: ServerConfig, d: NodeIn, node_id: int | None = None) -> Node:
+    n = _get(s, Node, node_id, "节点") if node_id else None
+    name = visible_name("name", "名称", d.name)
+    if s.scalar(select(Node.id).where(Node.deleted_at.is_(None), Node.name == name, Node.id != (node_id or 0))):
+        raise ApiError(409, "name_taken", f"已经有名为“{name}”的节点", "name")
+    try:
+        address = host(d.address)
+    except ValueError as e:
+        raise bad("address", f"地址：{e}") from None
+    if not 1 <= d.port <= 65535:
+        raise bad("port", "端口必须在 1 到 65535 之间")
+    params = _node_params(d)
+    taken = taken_ports(s, cfg, but_node=node_id)
+    if d.probe_port is not None:
+        check_port("probe_port", d.probe_port, taken, in_use_already=bool(n and n.enabled and n.probe_port == d.probe_port))
+        probe = d.probe_port
+    elif n and n.probe_port:
+        probe = n.probe_port
+    else:
+        span = store.get_many(s, ["entry.probe_port_first", "entry.probe_port_last"])
+        busy = taken.keys() | listening_ports()
+        free = (p for p in range(span["entry.probe_port_first"], span["entry.probe_port_last"] + 1) if p not in busy)
+        probe = next(free, None)
+        if probe is None:
+            raise ApiError(409, "no_probe_port", "探测端口用完了，请在设置里扩大范围", "probe_port")
+    if n is None:
+        n = Node()
+        s.add(n)
+    n.name, n.address, n.port, n.params, n.enabled, n.probe_port = name, address, d.port, params, d.enabled, probe
+    s.flush()
+    return n
+
+
+def _where_node_is_used(s: Session, n: Node) -> list[str]:
+    used = []
+    for r, p in s.execute(select(Rule, Port).outerjoin(Port, Port.id == Rule.port_id).where(Rule.outlet_node_id == n.id)):
+        used.append(f"{'端口“' + p.alias + '”的' if p else '全局'}规则“{r.name}”")
+    used += [f"端口“{p.alias}”的默认出口" for p in
+             s.scalars(select(Port).where(Port.deleted_at.is_(None), Port.outlet_node_id == n.id))]
+    used += [f"DNS 服务器 {d.address}" for d in s.scalars(select(DnsServer).where(DnsServer.outlet_node_id == n.id))]
+    used += [f"池“{p.name}”的回退出口" for p in s.scalars(select(Pool).where(Pool.fallback_node_id == n.id))]
+    return used
+
+
+def _confirm(confirmed: bool, grants: int, what: str) -> None:
+    if grants and not confirmed:
+        raise ApiError(409, "confirm_needed", f"{what}会解除 {grants} 条授权，相关用户将不能再使用它")
+
+
+def _active(s: Session, **target) -> list[Grant]:
+    return list(s.scalars(select(Grant).filter_by(active=True, **target)))
+
+
+def revoke(grants: list[Grant], reason: str) -> None:
+    for g in grants:
+        g.active, g.revoked_at, g.revoke_reason = False, utcnow(), reason
+
+
+def delete_node(s: Session, node_id: int, confirmed: bool) -> None:
+    n = _get(s, Node, node_id, "节点")
+    if used := _where_node_is_used(s, n):
+        raise ApiError(409, "in_use", "节点正在被使用，请先修改：" + "、".join(used))
+    line = s.scalar(select(Line).where(Line.node_id == n.id, Line.deleted_at.is_(None)))
+    if line:
+        grants = _active(s, line_id=line.id)
+        _confirm(confirmed, len(grants), "删除这个节点")
+        revoke(grants, f"节点“{n.name}”已删除")
+        line.deleted_at = utcnow()
+    s.execute(delete(PoolMember).where(PoolMember.node_id == n.id))
+    n.deleted_at = utcnow()
+
+
+def set_line(s: Session, node_id: int, enabled: bool, confirmed: bool) -> None:
+    n = _get(s, Node, node_id, "节点")
+    line = s.scalar(select(Line).where(Line.node_id == n.id, Line.deleted_at.is_(None)))
+    if enabled:
+        if store.get(s, "entry.ix_port") is None:
+            raise ApiError(409, "ix_port_missing", "请先在设置里填写 IX 共享端口")
+        if line:
+            line.enabled = True
+        else:
+            order = s.scalar(select(func.max(Line.sort_order)).where(Line.deleted_at.is_(None))) or 0
+            s.add(Line(node_id=n.id, sort_order=order + 10))
+    elif line and line.enabled:
+        grants = _active(s, line_id=line.id)
+        _confirm(confirmed, len(grants), "关闭这条线路")
+        revoke(grants, f"线路“{line.display_name or n.name}”已关闭")
+        line.enabled = False
+
+
+# ---------- ports ----------
+def save_port(s: Session, cfg: ServerConfig, d: PortIn, port_id: int | None = None) -> Port:
+    p = _get(s, Port, port_id, "端口") if port_id else None
+    alias = visible_name("alias", "别名", d.alias)
+    check_port("port", d.port, taken_ports(s, cfg, but_port=port_id), in_use_already=bool(p and p.enabled and p.port == d.port))
+    node_id = pool_id = None
+    if d.outlet_type == "node":
+        node_id = _get(s, Node, d.outlet_id or 0, "所选出口节点").id
+    elif d.outlet_type == "pool":
+        pool_id = _get(s, Pool, d.outlet_id, "所选池").id if d.outlet_id else s.scalar(select(Pool.id).where(Pool.is_system))
+    elif d.outlet_type != "block":
+        raise bad("outlet_type", "默认出口只能是节点、池或阻断")
+    if p is None:
+        p = Port()
+        s.add(p)
+    p.port, p.alias, p.enabled = d.port, alias, d.enabled
+    p.outlet_type, p.outlet_node_id, p.outlet_pool_id = d.outlet_type, node_id, pool_id
+    s.flush()
+    return p
+
+
+def delete_port(s: Session, port_id: int, confirmed: bool) -> None:
+    p = _get(s, Port, port_id, "端口")
+    grants = _active(s, port_id=p.id)
+    _confirm(confirmed, len(grants), "删除这个端口")
+    revoke(grants, f"端口“{p.alias}”已删除")
+    s.execute(delete(Rule).where(Rule.port_id == p.id))
+    p.deleted_at = utcnow()
+
+
+# ---------- users and grants ----------
+def save_user(s: Session, d: UserIn, user_id: int | None = None) -> User:
+    u = _get(s, User, user_id, "用户") if user_id else None
+    name = d.username.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,64}", name):
+        raise bad("username", "用户名需要 3 到 64 位字母、数字、下划线、点或短横线")
+    if s.scalar(select(User.id).where(User.deleted_at.is_(None), User.username == name, User.id != (user_id or 0))):
+        raise ApiError(409, "name_taken", f"用户名“{name}”已被使用", "username")
+    display = visible_name("display_name", "显示名", d.display_name or name)
+    if u is None:
+        u = User(sub_token=secrets.token_hex(32))
+        s.add(u)
+    u.username, u.display_name, u.enabled = name, display, d.enabled
+    s.flush()
+    u.status = user_status(u, utcnow())
+    _set_grants(s, u, d)
+    return u
+
+
+def _set_grants(s: Session, u: User, d: UserIn) -> None:
+    """By difference: grants that stay keep their UUID (F-61)."""
+    have = _active(s, user_id=u.id)
+    for kind, column, ids in (("port", "port_id", d.port_ids), ("line", "line_id", d.line_ids)):
+        if ids is None:
+            continue
+        wanted = set(ids)
+        current = {getattr(g, column): g for g in have if g.kind == kind}
+        revoke([g for i, g in current.items() if i not in wanted], "管理员取消授权")
+        for i in sorted(wanted - current.keys()):
+            if kind == "port":
+                name = _get(s, Port, i, "所选端口").alias
+            else:
+                line = _get(s, Line, i, "所选线路")
+                if not line.enabled:
+                    raise bad("line_ids", "所选线路没有开通")
+                name = line.display_name or s.get_one(Node, line.node_id).name
+            s.add(Grant(user_id=u.id, kind=kind, target_name=name, uuid=str(uuid.uuid4()), **{column: i}))
+    s.flush()
+
+
+def delete_user(s: Session, user_id: int) -> None:
+    u = _get(s, User, user_id, "用户")
+    revoke(_active(s, user_id=u.id), "用户已删除")
+    u.deleted_at = utcnow()
+
+
+def reset_token(s: Session, user_id: int) -> User:
+    u = _get(s, User, user_id, "用户")
+    u.sub_token = secrets.token_hex(32)
+    return u
+
+
+def new_uuid(s: Session, grant_id: int, value: str | None) -> Grant:
+    g = s.get(Grant, grant_id)
+    if g is None or not g.active:
+        raise ApiError(404, "not_found", "授权已不存在")
+    try:
+        uid = str(uuid.UUID(value.strip())) if value else str(uuid.uuid4())
+    except ValueError:
+        raise bad("uuid", "UUID 格式不对") from None
+    if s.scalar(select(Grant.id).where(Grant.uuid == uid, Grant.id != g.id)):
+        raise ApiError(409, "uuid_taken", "这个 UUID 已被使用", "uuid")
+    g.uuid = uid
+    return g
+
+
+# ---------- settings ----------
+def save_settings(s: Session, cfg: ServerConfig, changes: dict[str, Any]) -> None:
+    old_ix = store.get(s, "entry.ix_port")
+    store.put(s, changes, "admin")
+    ix = store.get(s, "entry.ix_port")
+    if ix is not None and ix != old_ix:
+        check_port("entry.ix_port", ix, taken_ports(s, cfg, but_ix=True), in_use_already=False)
+    if ix is None and old_ix is not None and s.scalar(
+            select(func.count()).select_from(Line).where(Line.deleted_at.is_(None), Line.enabled)):
+        raise ApiError(409, "in_use", "还有开通的线路，不能清空 IX 共享端口", "entry.ix_port")
+
+
+def search(q: str):
+    """Filter for the user list; % and _ typed by the user are ordinary characters."""
+    word = re.sub(r"([!%_])", r"!\1", q.strip())
+    return or_(User.username.like(f"%{word}%", escape="!"), User.display_name.like(f"%{word}%", escape="!"))

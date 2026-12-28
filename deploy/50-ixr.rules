@@ -1,0 +1,8 @@
+// The panel's user may start, stop and restart ixr-xray.service. Nothing else (spec 8.2).
+polkit.addRule(function (action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "ixr" &&
+        action.lookup("unit") === "ixr-xray.service" &&
+        ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {
+        return polkit.Result.YES;
+    }
+});

@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from ixr import __version__, config, logs, secret
+from ixr import __version__, config, door, logs, secret
 from ixr.db import lifecycle
 from ixr.db.engine import DatabaseError
 from ixr.settings.registry import SettingError
@@ -22,6 +22,12 @@ def cmd_init(cfg, args):
 def cmd_upgrade(cfg, _):
     before, after = lifecycle.upgrade(cfg)
     print(f"数据库结构已是最新（{after}）" if before == after else f"数据库结构已从 {before} 升级到 {after}")
+
+
+def cmd_door_password(cfg, _):
+    if cfg.panel.access_password_file is None:
+        raise config.ConfigError("配置文件里没有设置 access_password_file")
+    print(door.create(cfg.panel.access_password_file))
 
 
 def cmd_check(cfg, _):
@@ -54,6 +60,7 @@ def main(argv: list[str] | None = None) -> None:
     c.set_defaults(run=cmd_init)
     sub.add_parser("serve", help="启动面板").set_defaults(run=cmd_serve)
     sub.add_parser("upgrade", help="升级数据库结构（先停止面板）").set_defaults(run=cmd_upgrade)
+    sub.add_parser("door-password", help="生成新的临时访问密码，重启面板后生效").set_defaults(run=cmd_door_password)
     sub.add_parser("check", help="检查配置文件和数据库").set_defaults(run=cmd_check)
     args = p.parse_args(argv)
     try:

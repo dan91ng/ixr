@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
 from ixr.settings.registry import SettingError
+from ixr.xray.runtime import XrayError
 
 log = logging.getLogger("ixr")
 MESSAGES = {404: ("not_found", "没有找到"), 405: ("method_not_allowed", "不支持这种请求方式")}
@@ -30,6 +31,11 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(SettingError)
     async def _setting(_: Request, e: SettingError):
         return _reply(422, "invalid_setting", str(e), e.key)
+
+    @app.exception_handler(XrayError)
+    async def _xray(_: Request, e: XrayError):
+        log.warning("没有保存：%s", e)
+        return _reply(409, "xray_refused", f"没有保存。{e}")
 
     @app.exception_handler(RequestValidationError)
     async def _invalid(_: Request, e: RequestValidationError):

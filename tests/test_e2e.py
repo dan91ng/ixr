@@ -1,0 +1,247 @@
+"""From the admin interface to a working connection, with the real Xray 26.11.9 and three fake landing nodes."""
+import base64
+import json
+import re
+import socket
+import subprocess
+import time
+from datetime import UTC, datetime
+
+import pytest
+from ixr import door
+from ixr.app import create_app
+from ixr.db import lifecycle
+from ixr.db.models import Rule, User
+from ixr.settings import store
+from ixr.xray.apply import Applier
+from lab import XRAY, Client, Landing, XrayProcess, ask, free_port, read_link, until
+from starlette.testclient import TestClient
+
+
+@pytest.fixture(scope="module")
+def landing(tmp_path_factory):
+    assert XRAY.exists(), "needs the real Xray, see README"
+    assert "26.11.9" in subprocess.run([XRAY, "version"], capture_output=True, text=True).stdout
+    x = Landing(tmp_path_factory.mktemp("landing"))
+    yield x
+    x.close()
+
+
+class Panel:
+    def __init__(self, client, cfg, service, password):
+        self.http, self.cfg, self.service = client, cfg, service
+        client.post("/enter", data={"password": password})
+        until(service.pid)
+        until(lambda: not (cfg.storage.data_dir / "apply.pending").exists())
+        client.headers["X-CSRF-Token"] = client.get("/api/admin/overview").json()["csrf"]
+
+    def __call__(self, method, path, body=None, status=200):
+        r = self.http.request(method, "/api/admin" + path, json=body)
+        assert r.status_code == status, r.text
+        return r.json()
+
+    @property
+    def overview(self):
+        return self("GET", "/overview")
+
+    def links(self, user_id):
+        url = self("GET", f"/users/{user_id}")["subscriptions"]["v2ray"]
+        r = self.http.get(url.removeprefix("https://panel.example.com"))
+        assert r.status_code == 200, r.text
+        return base64.b64decode(r.text).decode().split("\n")
+
+
+@pytest.fixture
+def panel(cfg, db, tmp_path):
+    with db.write() as s:  # plain http: the fake nodes' servers answer the latency probe themselves
+        store.put(s, {"route.probe_url": "http://probe.example.com/generate_204", "route.probe_interval": 10,
+                      # Not the default range: the installation test may be running on the same machine.
+                      "entry.probe_port_first": 23200, "entry.probe_port_last": 23999,
+                      "security.subscription_per_minute": 600}, "test")
+    f = tmp_path / "door"
+    password = door.create(f)
+    cfg = cfg.model_copy(update={
+        "panel": cfg.panel.model_copy(update={"access_password_file": f}),
+        "xray": cfg.xray.model_copy(update={"binary": XRAY, "api": f"127.0.0.1:{free_port()}"})})
+    service = XrayProcess(cfg.xray.config, tmp_path / "relay.log")
+    try:
+        with TestClient(create_app(cfg, service), client=("127.0.0.1", 5), base_url="http://panel") as c:
+            yield Panel(c, cfg, service, password)
+    finally:
+        service.stop()
+
+
+@pytest.fixture
+def ready(panel, landing):
+    """Three nodes, all with a line; one port; alice may use everything, bob only the line of node 2."""
+    panel("PUT", "/settings", {"system.public_url": "https://panel.example.com", "entry.ixr_address": "127.0.0.1",
+                               "entry.ix_port": free_port()})
+    panel.nodes = {n: panel("POST", "/nodes", {"name": f"节点 {n}", **x})["id"] for n, x in landing.nodes.items()}
+    for i in panel.nodes.values():
+        panel("PUT", f"/nodes/{i}/line", {"enabled": True})
+    panel.lines = {n: next(x["line_id"] for x in panel.overview["nodes"] if x["id"] == i) for n, i in panel.nodes.items()}
+    panel.port = panel("POST", "/ports", {"port": free_port(), "alias": "main"})["id"]
+    pid = panel.service.pid()
+    a = panel("POST", "/users", {"username": "alice", "port_ids": [panel.port], "line_ids": list(panel.lines.values())})
+    b = panel("POST", "/users", {"username": "bob", "port_ids": [], "line_ids": [panel.lines[2]]})
+    assert a["applied"] == b["applied"] == "users" and panel.service.pid() == pid
+    panel.alice, panel.bob = a["id"], b["id"]
+    return panel
+
+
+@pytest.fixture
+def clients(tmp_path):
+    made = []
+
+    def make(links):
+        made.append(Client(tmp_path, links))
+        return made[-1]
+    yield make
+    for c in made:
+        c.close()
+
+
+ALICE = {n: f"alice | IX | 节点 {n}" for n in (1, 2, 3)}
+MAIN = "alice | IXR | main"
+
+
+def pool_up(c, name=MAIN):
+    """Right after a start the pool blocks until the first latency probe has finished."""
+    return until(lambda: (r := c.go(name)) != "blocked" and r)
+
+
+def test_from_node_to_connection(ready, clients):
+    links = ready.links(ready.alice)
+    assert [read_link(x)["ps"] for x in links] == [MAIN, *ALICE.values()]
+    c = clients(links)
+    assert {n: c.go(name) for n, name in ALICE.items()} == {1: "node1", 2: "node2", 3: "node3"}  # tcp, ws+tls, grpc
+    assert pool_up(c) in ("node1", "node2", "node3")
+    # Neither loopback nor private addresses, from either kind of entry.
+    private = ("127.0.0.1", "192.168.1.1", "10.0.0.1", "169.254.169.254")
+    assert set(c.go_all(*((name, h) for name in (MAIN, ALICE[1]) for h in private))) == {"blocked"}
+
+
+def test_rules_pools_and_dn42(ready, clients, db):
+    """Default outlet, a rule of the port, the DN42 pool, and what happens when a pool is empty."""
+    c = clients(ready.links(ready.alice))
+    pool_up(c)
+    assert c.go(MAIN, "wiki.dn42") == c.go(MAIN, "172.20.5.5") == "blocked"  # no node in the DN42 pool yet
+    node3 = ready("GET", f"/nodes/{ready.nodes[3]}") | {"name": "HK dn42", "probe_port": None}
+    assert ready("PUT", f"/nodes/{ready.nodes[3]}", node3)["applied"] == "restart"  # the keyword puts it into the pool
+    with db.write() as s:
+        s.add(Rule(port_id=ready.port, sort_order=1, name="r", ips=["11.22.7.0/24"], outlet_type="node",
+                   outlet_node_id=ready.nodes[2]))
+    port = ready.overview["ports"][0]
+    assert ready("PUT", f"/ports/{ready.port}", {"port": port["port"], "alias": "main", "outlet_type": "node",
+                                                 "outlet_id": ready.nodes[1]})["applied"] == "restart"
+    until(lambda: c.go(MAIN, "wiki.dn42") == "node3")
+    assert c.go(MAIN, "172.20.5.5") == "node3" and c.go(MAIN, "11.22.7.7") == "node2" and c.go(MAIN) == "node1"
+
+
+def test_all_nodes_down_blocks(ready, clients, landing):
+    c = clients(ready.links(ready.alice))
+    pool_up(c)
+    try:
+        for p in landing.procs.values():
+            p.stop()
+        assert c.go(MAIN) == c.go(ALICE[1]) == "blocked"
+    finally:
+        for p in landing.procs.values():
+            p.restart()
+
+
+def test_users_change_without_disturbing_anyone(ready, clients):
+    """Spec 8.7: the process number stays the same and other people's connections stay open."""
+    pid, starts = ready.service.pid(), ready.service.starts
+    alice, bob = clients(ready.links(ready.alice)), clients(old_links := ready.links(ready.bob))
+    with alice.open(ALICE[1]) as long:
+        assert ask(long) == "node1" and bob.go("bob | IX | 节点 2") == "node2"
+
+        def bob_can(c):
+            return c.go("bob | IX | 节点 2") == "node2"
+        grant = ready("GET", f"/users/{ready.bob}")["grants"][0]["id"]
+        ready("POST", f"/grants/{grant}/uuid", {})
+        fresh = clients(ready.links(ready.bob))
+        assert bob_can(fresh) and not bob_can(bob)
+        ready("PUT", f"/users/{ready.bob}", {"username": "bob", "enabled": False})
+        assert not bob_can(fresh)
+        ready("PUT", f"/users/{ready.bob}", {"username": "bob", "enabled": True})
+        assert bob_can(fresh)
+        carol = ready("POST", "/users", {"username": "carol", "line_ids": [ready.lines[3]]})["id"]
+        assert clients(ready.links(carol)).go("carol | IX | 节点 3") == "node3"
+        ready("DELETE", f"/users/{ready.bob}")
+        assert not bob_can(fresh)
+        # Renaming touches neither Xray nor the connection; the new name shows up in the subscription.
+        node = ready("GET", f"/nodes/{ready.nodes[1]}") | {"name": "Tokyo"}
+        assert ready("PUT", f"/nodes/{ready.nodes[1]}", node)["applied"] == "none"
+        assert read_link(ready.links(ready.alice)[1])["ps"] == "alice | IX | Tokyo"
+        assert ask(long) == "node1"
+    assert (ready.service.pid(), ready.service.starts) == (pid, starts) and len(old_links) == 1
+
+
+def test_expired_users_are_removed_by_the_regular_check(ready, clients, db):
+    c = clients(ready.links(ready.bob))
+    assert c.go("bob | IX | 节点 2") == "node2"
+    with db.write() as s:
+        s.get_one(User, ready.bob).expires_at = datetime.now(UTC)
+    ready.http.app.app.app.app.state.applier.check_users()
+    assert c.go("bob | IX | 节点 2") == "blocked"
+
+
+def test_refused_change_leaves_everything_as_it_was(ready, clients, db):
+    """A configuration Xray rejects, and one that passes the check but cannot start because a port is taken."""
+    c = clients(ready.links(ready.alice))
+    pid, before = ready.service.pid(), ready.cfg.xray.config.read_bytes()
+    node = ready("GET", f"/nodes/{ready.nodes[1]}")
+    r = ready("PUT", f"/nodes/{ready.nodes[1]}", node | {"tls": True, "fingerprint": "nonsense"}, status=409)
+    assert "nonsense" in r["error"]["message"] and ready.service.pid() == pid
+    assert ready("GET", f"/nodes/{ready.nodes[1]}") == node and ready.cfg.xray.config.read_bytes() == before
+
+    with socket.socket() as thief:  # takes the port between the check and the start
+        thief.bind(("0.0.0.0", 0))
+        wanted = thief.getsockname()[1]
+        started = time.monotonic()
+        r = ready("POST", "/ports", {"port": wanted, "alias": "late"}, status=409)
+        assert time.monotonic() - started < 8  # everybody is offline meanwhile
+    assert "已恢复原来的配置" in r["error"]["message"]
+    assert len(ready.overview["ports"]) == 1 and ready.cfg.xray.config.read_bytes() == before
+    assert not (ready.cfg.storage.data_dir / "apply.pending").exists()
+    assert c.go(ALICE[1]) == "node1" and ready.overview["problem"] is None
+
+
+def test_start_up_repairs_a_wrong_or_missing_file(ready, clients, tmp_path):
+    c = clients(ready.links(ready.alice))
+    good = ready.cfg.xray.config.read_bytes()
+    db = lifecycle.open_database(ready.cfg)
+    a = Applier(ready.cfg, db, ready.service)
+    for damage in (lambda f: f.write_text("{}"), lambda f: f.unlink(), lambda f: ready.service.stop(),
+                   lambda f: a.marker.touch()):
+        damage(ready.cfg.xray.config)
+        starts = ready.service.starts
+        a.align()
+        assert a.problem is None and ready.service.starts == starts + 1
+        assert ready.cfg.xray.config.read_bytes() == good and c.go(ALICE[1]) == "node1"
+    a.align()
+    assert ready.service.starts == starts + 1  # nothing wrong: no restart
+    db.close()
+
+
+def test_subscription_formats(ready):
+    user = ready("GET", f"/users/{ready.alice}")
+    path = {f: u.removeprefix("https://panel.example.com") for f, u in user["subscriptions"].items()}
+    r = ready.http.get(path["surge"])
+    lines = r.text.splitlines()
+    assert lines[0] == f"#!MANAGED-CONFIG {user['subscriptions']['surge']} interval=86400 strict=false"
+    assert lines[2] == "[Proxy]" and len(lines) == 7
+    assert re.fullmatch(r"alice \| IXR \| main = vmess, 127\.0\.0\.1, \d+, username=[0-9a-f-]{36}, vmess-aead=true, tls=false",
+                        lines[3])
+    assert r.headers["subscription-userinfo"] == "upload=0; download=0"
+    assert base64.b64decode(r.headers["profile-title"].removeprefix("base64:")).decode() == "IXR - alice"
+    assert ready.http.get(path["v2ray"].replace("format=v2ray", "format=base64")).text == ready.http.get(path["v2ray"]).text
+    ready("POST", f"/users/{ready.alice}/token")
+    assert ready.http.get(path["v2ray"]).status_code == 404
+
+
+def test_generated_file_is_readable_by_xrays_group_only(ready):
+    assert ready.cfg.xray.config.stat().st_mode & 0o777 == 0o640
+    assert json.loads(ready.cfg.xray.config.read_bytes())["api"]["listen"] == ready.cfg.xray.api

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IXR 后台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/admin.js" defer></script>
+</head>
+<body>
+<header><h1 id="panel">IXR</h1><span class="muted" id="version"></span></header>
+<main>
+  <div class="banner" id="problem" role="alert" hidden></div>
+  <section><div class="bar"><h2>设置</h2><button id="save-settings" class="main">保存设置</button></div><div class="grid" id="settings"></div></section>
+  <section><div class="bar"><h2>节点与线路</h2><button id="import-node">从链接导入</button><button id="add-node" class="main">新增节点</button></div><table id="nodes"></table></section>
+  <section><div class="bar"><h2>IXR 端口</h2><button id="add-port" class="main">新增端口</button></div><table id="ports"></table></section>
+  <section><div class="bar"><h2>用户</h2><button id="add-user" class="main">新增用户</button></div>
+    <label><span class="muted">按用户名或显示名搜索</span><input id="search" type="search"></label>
+    <table id="users"></table><div class="bar"><span class="muted" id="count"></span><button id="prev">上一页</button><button id="next">下一页</button></div></section>
+</main>
+<dialog id="dialog"><form method="dialog" id="form"></form></dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

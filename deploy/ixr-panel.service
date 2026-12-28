@@ -1,0 +1,45 @@
+[Unit]
+Description=IXR panel
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ixr
+Group=ixr
+ExecStart=/opt/ixr/bin/ixr serve
+Restart=always
+RestartSec=3
+UMask=0077
+StateDirectory=ixr
+StateDirectoryMode=0700
+ReadWritePaths=/etc/ixr/xray
+
+# Yield to whatever else runs on this machine (spec 8.9).
+MemoryMax=250M
+MemorySwapMax=0
+CPUWeight=50
+OOMScoreAdjust=500
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
