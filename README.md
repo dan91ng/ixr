@@ -10,10 +10,10 @@
 
 在 Windows 的 WSL（Debian 13）里，以 root 运行下面一条，会同步代码并同时跑全部测试：
 
-    bash tools/wsl_test.sh             # 单元测试和真实 Xray 的端到端测试
+    bash tools/wsl_test.sh             # 单元测试、真实 Xray 的端到端测试、浏览器页面测试、内存检查
     bash tools/wsl_test.sh --install   # 另外打安装包，并测试安装、共存、卸载
 
-它需要：用户 `dev`、虚拟环境 `/home/dev/venv`、Node.js 20.19 以上和 npm、`/opt/xray-dev` 里的 Xray 程序和 geo 文件（SHA256 见 `docs/xray-findings.md`）、目录 `/opt/ixr-build`（放打包用的下载文件）。
+它需要：用户 `dev`、虚拟环境 `/home/dev/venv`、Node.js 20.19 以上和 npm、`/opt/xray-dev` 里的 Xray 程序和 geo 文件（SHA256 见 `docs/xray-findings.md`）、软件包 `chromium-headless-shell`、`/opt/nginx-dev` 里的 Nginx（`apt-get download nginx` 后用 `dpkg -x` 解压即可，不用安装；放在别处时设置环境变量 `NGINX`）、目录 `/opt/ixr-build`（放打包用的下载文件）。
 
 打安装包：`tools/build_release.sh <放下载文件的目录> <输出目录>`，缺少的 Xray 和 Python 会自动下载并核对 SHA256。
 包里带齐了 Python 3.13、依赖和 Xray，服务器上不下载、不编译。解压后：
@@ -22,6 +22,12 @@
     ./upgrade.sh                       # 升级已安装的 IXR，失败自动退回；Xray 不重启
     /opt/ixr/restore.sh 备份文件        # 从备份恢复数据库；会先验证，失败自动退回
     /opt/ixr/uninstall.sh [--purge]    # 默认保留数据库；--purge 连数据一起删除
+
+用 Nginx 提供 HTTPS 时，参考安装包里的 `nginx.example.conf`（源文件在 `deploy/`），前面还有一层代理时的改法也写在里面。
+
+内存有没有增长：面板每小时在日志里记一行，运行满一天后查看：
+
+    journalctl -u ixr-panel --since -25h | grep 面板内存
 
 忘记管理员密码（会生成新密码并显示一次；加 `--username 名字` 可以同时改用户名）：
 

@@ -102,6 +102,27 @@ def totp_recovery_codes(request: Request, body: SecondIn):
     return {"recovery_codes": codes}
 
 
+# ---------- server.toml ----------
+SERVER = {
+    "panel.listen_host": "监听地址", "panel.listen_port": "监听端口", "panel.trusted_proxies": "可信代理",
+    "panel.discover_proxy": "识别代理模式", "storage.data_dir": "数据目录", "storage.backup_dir": "备份目录",
+    "storage.secret_key_file": "主密钥文件", "log.level": "日志级别", "xray.binary": "Xray 程序", "xray.config": "Xray 配置文件",
+    "xray.service": "Xray 服务名", "xray.api": "Xray 接口",
+}
+
+
+@router.get("/server")
+def server(request: Request):
+    """What the panel was started with (spec 5.6). Only to look at: whoever may change it has access to the server anyway."""
+    values, out = request.app.state.cfg.model_dump(mode="json"), []
+    for key, label in SERVER.items():
+        section, name = key.split(".")
+        v = values[section][name]
+        text = ("是" if v else "否") if isinstance(v, bool) else ("、".join(v) or "无") if isinstance(v, list) else str(v)
+        out.append({"key": key, "label": label, "value": text})
+    return {"values": out}
+
+
 # ---------- records ----------
 class Wanted(BaseModel):
     """How the list and the file are narrowed down. Days are those of the system's time zone."""

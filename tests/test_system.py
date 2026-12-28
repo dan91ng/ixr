@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import PASSWORD, ROOT, sign_in
-from ixr import audit, backup, manage, routing, secret, totp
+from ixr import audit, backup, manage, monitor, routing, secret, totp
 from ixr.app import create_app
 from ixr.db.models import (
     Admin,
@@ -588,3 +588,19 @@ def test_pool_members_are_recorded_only_when_they_change(cfg, db):
         with audit.watch(s) as found:
             routing.save_pool(s, PoolIn(name="p", member_ids=[n.id]), p.id)
         assert found == []
+
+
+# ---------- what the panel was started with ----------
+def test_server_settings_are_shown_only(web, cfg):
+    values = {x["key"]: x["value"] for x in web.get("/api/admin/server").json()["values"]}
+    assert values["storage.data_dir"] == str(cfg.storage.data_dir) and values["panel.trusted_proxies"] == "无"
+    assert values["panel.discover_proxy"] == "否" and values["xray.service"] == "ixr-xray.service"
+    known = {f"{a}.{b}" for a, x in cfg.model_dump().items() if isinstance(x, dict) for b in x}
+    assert known - set(values) <= {"panel.access_password_file"} and set(values) <= known
+    for method in ("POST", "PUT", "DELETE"):
+        assert web.request(method, "/api/admin/server", json={}).status_code == 405
+
+
+def test_memory_is_written_down():
+    now, most = monitor.memory()
+    assert 10 < now <= most < 2000

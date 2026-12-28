@@ -112,6 +112,7 @@ ACTIONS = {
     "subscription_reset": "重置订阅链接", "usage_cleared": "清零流量", "uuid_changed": "更换 UUID",
     "quota_auto_reset": "自动清零流量", "status_auto_changed": "用户状态自动变化",
     "node_added": "新增节点", "node_changed": "修改节点", "node_deleted": "删除节点", "line_changed": "开关线路",
+    "line_renamed": "修改线路名称", "lines_ordered": "调整线路顺序",
     "port_added": "新增端口", "port_changed": "修改端口", "port_deleted": "删除端口",
     "rule_added": "新增规则", "rule_changed": "修改规则", "rule_deleted": "删除规则", "rules_ordered": "调整规则顺序",
     "pool_added": "新增自动池", "pool_changed": "修改自动池", "pool_deleted": "删除自动池",

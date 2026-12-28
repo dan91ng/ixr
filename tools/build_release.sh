@@ -55,7 +55,7 @@ exec /opt/ixr/python/bin/python3.13 -I -B -c 'import sys; sys.path.insert(0, "/o
 EOF
 chmod 755 "$pkg/app/bin/ixr" "$pkg/app/bin/xray"
 echo "$version" > "$pkg/app/VERSION"
-cp "$root"/deploy/{install.sh,upgrade.sh,uninstall.sh,restore.sh,lib.sh,ixr-panel.service,ixr-xray.service,50-ixr.rules} "$pkg/"
+cp "$root"/deploy/{install.sh,upgrade.sh,uninstall.sh,restore.sh,lib.sh,ixr-panel.service,ixr-xray.service,50-ixr.rules,nginx.example.conf} "$pkg/"
 chmod 755 "$pkg/install.sh" "$pkg/upgrade.sh" "$pkg/uninstall.sh" "$pkg/restore.sh"
 # Windows line endings would break the scripts and units (B-14).
 if grep -rlI $'\r' "$pkg" --include='*.sh' --include='*.service' --include='*.rules' --include=ixr --include='*.py' --exclude-dir=python; then

@@ -95,6 +95,12 @@ def _node_outbound(n: Node) -> dict[str, Any]:
             "streamSettings": _stream(p)}
 
 
+def in_pool(p: Pool, n: Node, picked: set[int]) -> bool:
+    """`picked`: the nodes that were put into the pool by hand."""
+    word = p.keyword.strip().casefold()
+    return p.is_system or n.id in picked or bool(word and word in n.name.casefold())
+
+
 def user_status(u: User, now: datetime) -> str:
     """Priority: disabled > expired > quota exhausted > active (F-62)."""
     if not u.enabled:
@@ -122,9 +128,7 @@ def render(s: Session, api: str) -> dict[str, Any]:
 
     balancers = []
     for p in pools:
-        word = p.keyword.strip().casefold()
-        members = [node_tag(n.id) for n in nodes.values()
-                   if p.is_system or n.id in picked.get(p.id, ()) or (word and word in n.name.casefold())]
+        members = [node_tag(n.id) for n in nodes.values() if in_pool(p, n, picked.get(p.id, set()))]
         if members:
             fallback = node_tag(p.fallback_node_id) if p.fallback_node_id in nodes else BLOCK
             balancers.append({"tag": pool_tag(p.id), "selector": members, "strategy": {"type": "leastPing"},

@@ -3,7 +3,7 @@ import { onMounted, ref } from "vue";
 import CopyButton from "../CopyButton.vue";
 import { STATUS, bytes, time } from "../shared";
 import UserForm, { type UserDetail } from "./UserForm.vue";
-import { Cancelled, ask, call, change, sure, useAction } from "./state";
+import { call, change, sure, useAction } from "./state";
 
 const props = defineProps<{ id: number }>();
 const emit = defineEmits<{ changed: [] }>();
@@ -25,9 +25,12 @@ const token = () => act(async () => {
   await sure("重置订阅链接", "旧的订阅链接会立即失效，用户要重新导入。", "重置订阅链接");
   await change("POST", `/users/${props.id}/token`);
 });
-const uuid = (g: UserDetail["grants"][number]) => act(async () => {
-  if (!(await ask("更换 UUID", `更换“${g.target}”的 UUID 后，旧的节点链接会失效，用户更新订阅后恢复。`, [{ value: "yes", label: "更换" }]))) throw new Cancelled();
-  await change("POST", `/grants/${g.id}/uuid`, {});
+const changing = ref<number | null>(null); // the grant that gets a new UUID
+const wanted = ref("");
+function startUuid(id: number) { changing.value = changing.value === id ? null : id; wanted.value = ""; }
+const uuid = () => act(async () => {
+  await change("POST", `/grants/${changing.value}/uuid`, { uuid: wanted.value.trim() || null });
+  changing.value = null;
 });
 const remove = () => run(async () => {
   await sure("删除用户", `确定删除用户“${user.value!.username}”？其端口和线路授权会一起解除。`, "删除用户");
@@ -54,7 +57,12 @@ onMounted(load);
       <details v-if="user.grants.length">
         <summary>单个节点链接（{{ user.grants.length }}）</summary>
         <div class="links">
-          <div v-for="g in user.grants" :key="g.id" class="link-row grant"><b>{{ g.kind === "port" ? "IXR" : "IX" }} · {{ g.target }}</b><input :value="g.link ?? '暂时不可用'" readonly :aria-label="g.target + ' 的节点链接'"><CopyButton v-if="g.link" :text="g.link" /><button type="button" class="btn ghost" :disabled="busy" @click="uuid(g)">更换 UUID</button></div>
+          <template v-for="g in user.grants" :key="g.id"><div class="link-row grant"><b>{{ g.kind === "port" ? "IXR" : "IX" }} · {{ g.target }}</b><input :value="g.link ?? '暂时不可用'" readonly :aria-label="g.target + ' 的节点链接'"><CopyButton v-if="g.link" :text="g.link" /><button type="button" class="btn ghost" :disabled="busy" :aria-expanded="changing === g.id" @click="startUuid(g.id)">更换 UUID</button></div>
+            <form v-if="changing === g.id" class="note" @submit.prevent="uuid">
+              更换后，旧的节点链接会失效，用户更新订阅后恢复。
+              <div class="line-form"><input v-model="wanted" maxlength="64" autocomplete="off" spellcheck="false" placeholder="留空则随机生成；也可以填入指定的 UUID" :aria-label="g.target + ' 的新 UUID'"><button class="btn" :disabled="busy">更换</button><button type="button" class="btn ghost" @click="changing = null">取消</button></div>
+            </form>
+          </template>
         </div>
       </details>
       <div class="actions top-space">

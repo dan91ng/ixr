@@ -19,7 +19,7 @@ from ixr.errors import ApiError
 from ixr.settings import store
 from ixr.settings.registry import host
 from ixr.vmess import CIPHERS, NETWORKS
-from ixr.xray.render import user_status
+from ixr.xray.render import in_pool, user_status
 
 
 class _In(BaseModel):
@@ -51,6 +51,8 @@ class PortIn(_In):
     enabled: bool = True
     outlet_type: str = "pool"
     outlet_id: int | None = None  # empty with "pool": the system pool
+    sniffing: bool | None = None  # left out: as it is, on for a new port
+    sniff_route_only: bool | None = None
 
 
 class UserIn(_In):
@@ -209,10 +211,48 @@ def _active(s: Session, **target) -> list[Grant]:
     return list(s.scalars(select(Grant).filter_by(active=True, **target)))
 
 
+def target_name(s: Session, g: Grant) -> str:
+    """What the port or line is called now; for a grant that has ended, what it was called then."""
+    if g.active and g.port_id and (p := s.get(Port, g.port_id)):
+        return p.alias
+    if g.active and g.line_id and (ln := s.get(Line, g.line_id)):
+        return ln.display_name or s.get_one(Node, ln.node_id).name
+    return g.target_name
+
+
 def revoke(grants: list[Grant], reason: str) -> None:
     for g in grants:
+        g.target_name = target_name(object_session(g), g)  # from now on only this says what it was for
         g.active, g.revoked_at, g.revoke_reason, g.quiet_rounds = False, utcnow(), reason, 0
         object_session(g).info.setdefault("revoked", []).append(g)  # noted on the version, so a rollback can undo it
+
+
+def _pools_of(s: Session, n: Node) -> tuple[list[str], list[str]]:
+    """The pools the node is in, and those of them that would be empty without it."""
+    picked: dict[int, set[int]] = {}
+    for m in s.scalars(select(PoolMember)):
+        picked.setdefault(m.pool_id, set()).add(m.node_id)
+    others = s.scalars(select(Node).where(Node.deleted_at.is_(None), Node.enabled, Node.id != n.id)).all()
+    found, emptied = [], []
+    for p in s.scalars(select(Pool).order_by(Pool.id)):
+        mine = picked.get(p.id, set())
+        if n.id in mine or (n.enabled and in_pool(p, n, mine)):
+            found.append(p.name)
+            if n.enabled and not any(in_pool(p, x, mine) for x in others):
+                emptied.append(p.name)
+    return found, emptied
+
+
+def _effects_of_deleting(s: Session, n: Node, line: Line | None, grants: int) -> str:
+    effects = []
+    if line and line.enabled:
+        effects.append("关闭它的 IX 线路" + (f"，解除 {grants} 条授权，相关用户将不能再使用它" if grants else ""))
+    pools, emptied = _pools_of(s, n)
+    if pools:
+        effects.append(f"把它从自动池 {'、'.join(pools)} 里移除")
+    if emptied:
+        effects.append(f"让自动池 {'、'.join(emptied)} 变空，走它的流量会被阻断")
+    return f"删除节点“{n.name}”会" + "；".join(effects) if effects else f"确定删除节点“{n.name}”吗？没有别的设置在使用它"
 
 
 def delete_node(s: Session, node_id: int, confirmed: bool) -> Node:
@@ -220,9 +260,10 @@ def delete_node(s: Session, node_id: int, confirmed: bool) -> Node:
     if used := _where_node_is_used(s, n):
         raise ApiError(409, "in_use", "节点正在被使用，请先修改：" + "、".join(used))
     line = s.scalar(select(Line).where(Line.node_id == n.id, Line.deleted_at.is_(None)))
+    grants = _active(s, line_id=line.id) if line else []
+    if not confirmed:
+        raise ApiError(409, "confirm_needed", _effects_of_deleting(s, n, line, len(grants)))
     if line:
-        grants = _active(s, line_id=line.id)
-        _confirm(confirmed, len(grants), "删除这个节点")
         revoke(grants, f"节点“{n.name}”已删除")
         line.deleted_at = utcnow()
     s.execute(delete(PoolMember).where(PoolMember.node_id == n.id))
@@ -249,6 +290,21 @@ def set_line(s: Session, node_id: int, enabled: bool, confirmed: bool) -> Node:
     return n
 
 
+def rename_line(s: Session, line_id: int, name: str) -> Node:
+    """What users see instead of the node's name. Empty: the node's name again."""
+    line = _get(s, Line, line_id, "线路")
+    line.display_name = visible_name("name", "线路名称", name) if name.strip() else None
+    return s.get_one(Node, line.node_id)
+
+
+def order_lines(s: Session, ids: list[int]) -> None:
+    lines = {x.id: x for x in s.scalars(select(Line).where(Line.deleted_at.is_(None), Line.enabled))}
+    if sorted(ids) != sorted(lines):
+        raise ApiError(409, "changed_meanwhile", "线路已经有变化，请刷新后再调整顺序")
+    for n, i in enumerate(ids, 1):
+        lines[i].sort_order = n * 10
+
+
 # ---------- ports ----------
 def save_port(s: Session, cfg: ServerConfig, d: PortIn, port_id: int | None = None) -> Port:
     p = _get(s, Port, port_id, "端口") if port_id else None
@@ -260,6 +316,10 @@ def save_port(s: Session, cfg: ServerConfig, d: PortIn, port_id: int | None = No
         p = Port()
         s.add(p)
     p.port, p.alias, p.enabled = d.port, alias, d.enabled
+    if d.sniffing is not None:
+        p.sniffing = d.sniffing
+    if d.sniff_route_only is not None:
+        p.sniff_route_only = d.sniff_route_only
     for k, v in to.items():
         setattr(p, k, v)
     s.flush()

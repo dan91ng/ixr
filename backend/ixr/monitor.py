@@ -8,12 +8,14 @@ import ipaddress
 import json
 import logging
 import queue
+import re
 import socket
 import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -105,6 +107,12 @@ def through(probe_port: int, url: str, timeout: float = THROUGH_TIMEOUT) -> tupl
     return str(ipaddress.ip_address(body.decode("ascii", "replace").strip())), max(1, took)
 
 
+def memory(status: Path = Path("/proc/self/status")) -> tuple[int, int]:
+    """What the panel uses now and has used at most, in MB."""
+    found = dict(re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", status.read_text(), re.MULTILINE))
+    return int(found["VmRSS"]) // 1024, int(found["VmHWM"]) // 1024
+
+
 def at_once[T, R](work: Callable[[T], R], items: Iterable[T], n: int) -> dict[T, R]:
     """Like a thread pool, but with threads that do not hold up the end of the program."""
     todo: queue.SimpleQueue[T] = queue.SimpleQueue()
@@ -160,9 +168,12 @@ class Monitor:
             self._thread.join(timeout=10)
 
     def _loop(self) -> None:
-        due = 0.0
+        due = report = 0.0
         while not self._stop:
             try:
+                if time.monotonic() >= report:  # so that the log shows whether it grows
+                    report = time.monotonic() + 3600
+                    log.info("面板内存 %d MB，最高 %d MB", *memory())
                 self.run_jobs()
                 if time.monotonic() >= due:
                     due = time.monotonic() + 60  # in case the next line fails

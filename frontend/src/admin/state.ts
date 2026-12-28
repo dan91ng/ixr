@@ -5,7 +5,7 @@ import { ApiError, api, messageOf, session, sleep } from "../shared";
 export interface Me { username: string; csrf: string; version: string; panel_name: string; timezone: string; monitor_url: string | null; password_min: number; totp: boolean; recovery_codes: number }
 export interface Node {
   id: number; name: string; enabled: boolean; address: string; port: number; network: string; tls: boolean; probe_port: number | null;
-  line_id: number | null; grants: number; traffic: number; status: Status | null;
+  line_id: number | null; line_name: string | null; line_order: number; grants: number; traffic: number; status: Status | null;
 }
 export interface Status {
   state: "unknown" | "ok" | "watching" | "offline"; state_since: string | null; latency_ms: number | null; checked_at: string | null;
@@ -17,7 +17,7 @@ export interface Rule {
   outlet_type: string; outlet_id: number | null; outlet_ip: string | null;
 }
 export interface Dns { id: number; address: string; domains: string[]; skip_fallback: boolean; enabled: boolean; outlet_type: string; outlet_id: number | null }
-export interface Port { id: number; port: number; alias: string; enabled: boolean; outlet_type: string; outlet_id: number | null; grants: number; traffic: number }
+export interface Port { id: number; port: number; alias: string; enabled: boolean; outlet_type: string; outlet_id: number | null; grants: number; traffic: number; sniffing: boolean; sniff_route_only: boolean }
 export interface Setting {
   key: string; group: string; label: string; help: string; optional: boolean; value: any;
   kind: "text" | "number" | "switch" | "choice" | "list" | "numbers"; min?: number; max?: number; options?: string[];
@@ -154,6 +154,9 @@ export function useFreshState() {
   const timer = window.setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, 30000);
   onUnmounted(() => clearInterval(timer));
 }
+
+// Nodes with a line, in the order in which users see them.
+export const openLines = () => app.data!.nodes.filter((n) => n.line_id).sort((a, b) => a.line_order - b.line_order || a.line_id! - b.line_id!);
 
 export const STATE: Record<string, string> = { ok: "正常", watching: "观察中", offline: "离线", unknown: "未检测", disabled: "已停用" };
 export const stateOf = (n: Node) => (n.enabled ? n.status?.state ?? "unknown" : "disabled");

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
 import { copy, duration, time } from "../shared";
+import Lines from "./Lines.vue";
 import NodeForm from "./NodeForm.vue";
 import SettingField from "./SettingField.vue";
-import { type Node, STATE, app, call, change, inPool, measure, ms, say, setting, stateOf, sure, useAction, useFreshState } from "./state";
+import { type Node, STATE, app, call, change, inPool, measure, ms, say, setting, stateOf, useAction, useFreshState } from "./state";
 
 const d = computed(() => app.data!);
 const link = ref("");
@@ -36,10 +37,8 @@ const copyUuid = (n: Node) => row.run(async () => copied(await uuid(n), `“${n.
 const copyLink = (n: Node) => row.run(async () => copied((await call("GET", `/nodes/${n.id}/link`)).link, `“${n.name}”的落地链接`));
 const edit = (n: Node) => row.run(async () => { delete uuids[n.id]; form.value = { node: await call("GET", `/nodes/${n.id}`), id: n.id, notes: [] }; });
 const setLine = (n: Node) => row.run(() => change("PUT", `/nodes/${n.id}/line`, { enabled: !n.line_id }));
-const remove = (n: Node) => row.run(async () => {
-  await sure("删除出口", `确定删除出口“${n.name}”？`, "删除");
-  await change("DELETE", `/nodes/${n.id}`);
-});
+// The panel answers with a question that says what else will be affected.
+const remove = (n: Node) => row.run(() => change("DELETE", `/nodes/${n.id}`));
 </script>
 
 <template>
@@ -80,7 +79,7 @@ const remove = (n: Node) => row.run(async () => {
               <button type="button" class="link" :disabled="row.busy.value" @click="showUuid(n)">{{ uuids[n.id] ? "隐藏" : "显示" }}</button>
               <button type="button" class="link" :disabled="row.busy.value" @click="copyUuid(n)">复制</button>
             </span></div></td>
-            <td>{{ n.line_id ? `已开通 · ${n.grants} 个授权` : "未开通" }}</td>
+            <td>{{ n.line_id ? `已开通${n.line_name ? `（${n.line_name}）` : ""} · ${n.grants} 个授权` : "未开通" }}</td>
             <td><div class="actions">
               <button type="button" class="btn compact" :disabled="row.busy.value" @click="edit(n)">落地配置</button>
               <button type="button" class="btn ghost compact" :disabled="probing.busy.value || !n.enabled" @click="probe(n)">测速</button>
@@ -95,6 +94,7 @@ const remove = (n: Node) => row.run(async () => {
     </div>
     <p class="hint pad">“不一致”表示访问外网时用的 IP 和落地地址解析出的 IP 不同，中转或多 IP 的机器属于正常情况。</p>
   </div>
+  <Lines />
   <div class="card">
     <h3>IX 共享入口</h3>
     <div class="grid"><SettingField name="entry.ix_address" title="导出连接地址" button="保存地址" /><SettingField name="entry.ix_port" title="监听端口" button="保存端口" /></div>

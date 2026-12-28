@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive } from "vue";
+import ServerInfo from "./ServerInfo.vue";
 import SettingInput from "./SettingInput.vue";
 import { app, change, load, shown, typed, useAction } from "./state";
 
@@ -35,5 +36,6 @@ const save = () => run(async () => {
         <button class="btn" :disabled="busy">{{ busy ? "正在保存…" : "保存设置" }}</button>
       </div>
     </form>
+    <ServerInfo />
   </section>
 </template>

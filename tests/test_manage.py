@@ -6,12 +6,13 @@ import socket
 
 import pytest
 from conftest import sign_in
-from ixr import manage, vmess
+from ixr import manage, routing, subscription, vmess
 from ixr.app import create_app
-from ixr.db.models import Grant, Line, Node, Port, Rule, User
+from ixr.db.models import Grant, Line, Node, Pool, Port, Rule, User
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, PortIn, UserIn
 from ixr.settings import store
+from ixr.xray.render import render
 from sqlalchemy import select
 from starlette.testclient import TestClient
 
@@ -221,3 +222,77 @@ def test_subscription_errors(cfg, db):
         assert r.status_code == 403 and "已停用" in r.text
         codes = [c.get("/subscription.php").status_code for _ in range(40)]
         assert codes[-1] == 429 and codes[0] == 404
+
+
+# ---------- lines, sniffing, deleting ----------
+def test_line_names_and_order(cfg, db):
+    with db.write() as s:
+        n, ln, p = setup_line(s, cfg)
+        m = manage.save_node(s, cfg, node(name="n2"))
+        manage.set_line(s, m.id, True, False)
+        s.flush()
+        other = s.scalars(select(Line).where(Line.node_id == m.id)).one()
+        store.put(s, {"entry.ixr_address": "relay.example.com"}, "t")
+        u = manage.save_user(s, UserIn(username="alice", port_ids=[p.id], line_ids=[ln.id, other.id]))
+        s.flush()
+
+        def names():
+            s.flush()
+            return [x.name for x in subscription.entries(s, u)]
+        assert names() == ["alice | IXR | p", "alice | IX | n1", "alice | IX | n2"]
+        manage.order_lines(s, [other.id, ln.id])
+        assert manage.rename_line(s, ln.id, "  Tokyo ").id == n.id
+        assert names() == ["alice | IXR | p", "alice | IX | n2", "alice | IX | Tokyo"]
+        manage.rename_line(s, ln.id, " ")
+        assert ln.display_name is None and names()[-1] == "alice | IX | n1"
+        for ids in ([ln.id], [ln.id, ln.id, other.id], [ln.id, 99]):
+            with pytest.raises(ApiError) as e:
+                manage.order_lines(s, ids)
+            assert e.value.code == "changed_meanwhile"
+        with pytest.raises(ApiError):
+            manage.rename_line(s, ln.id, "x" * 65)
+        # What a grant was for is written down when it ends, not when it began.
+        manage.rename_line(s, ln.id, "Tokyo")
+        g = s.scalars(select(Grant).where(Grant.line_id == ln.id)).one()
+        assert g.target_name == "n1" and manage.target_name(s, g) == "Tokyo"
+        manage.set_line(s, n.id, False, True)
+        manage.rename_line(s, ln.id, "Osaka")
+        assert g.target_name == manage.target_name(s, g) == "Tokyo"
+
+
+def test_sniffing_belongs_to_the_port(cfg, db):
+    with db.write() as s:
+        p = manage.save_port(s, cfg, PortIn(port=20001, alias="p"))
+        s.flush()
+        assert p.sniffing and p.sniff_route_only
+        manage.save_port(s, cfg, PortIn(port=20001, alias="p", sniffing=False, sniff_route_only=False), p.id)
+        manage.save_port(s, cfg, PortIn(port=20001, alias="q"), p.id)  # left out: as it was
+        s.flush()
+        assert not p.sniffing and not p.sniff_route_only and "sniffing" not in render(s, "127.0.0.1:1")["inbounds"][0]
+        manage.save_port(s, cfg, PortIn(port=20001, alias="q", sniffing=True), p.id)
+        s.flush()
+        assert render(s, "127.0.0.1:1")["inbounds"][0]["sniffing"]["routeOnly"] is False
+
+
+def test_deleting_a_node_names_its_pools(cfg, db):
+    def question(n):
+        with pytest.raises(ApiError) as e:
+            manage.delete_node(s, n.id, False)
+        assert e.value.code == "confirm_needed" and n.deleted_at is None
+        return e.value.message
+    with db.write() as s:
+        system = s.scalars(select(Pool.name).where(Pool.is_system)).one()
+        a, b = manage.save_node(s, cfg, node(name="HK 1")), manage.save_node(s, cfg, node(name="JP 1"))
+        s.flush()
+        routing.save_pool(s, routing.PoolIn(name="asia", member_ids=[a.id, b.id]))
+        routing.save_pool(s, routing.PoolIn(name="harbour", keyword="hk"))
+        s.flush()
+        said = question(a)
+        assert f"自动池 {system}、asia、harbour 里移除" in said and "自动池 harbour 变空" in said and "授权" not in said
+        assert "harbour" not in question(b) and "变空" not in question(b)
+        manage.save_node(s, cfg, node(name="HK 1", enabled=False), a.id)
+        s.flush()
+        assert "asia" in question(a) and "harbour" not in question(a) and "变空" not in question(a)
+        manage.delete_node(s, a.id, True)
+        s.flush()
+        assert f"自动池 {system}、asia 变空" in question(b)

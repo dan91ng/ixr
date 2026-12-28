@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive } from "vue";
 import { GB } from "../shared";
-import { app, change, useAction } from "./state";
+import { app, change, openLines, useAction } from "./state";
 
 export interface UserDetail {
   id: number; username: string; display_name: string; enabled: boolean; status: string; quota_bytes: number | null; expires_local: string | null;
@@ -24,7 +24,7 @@ const start = () => ({
   port_ids: [...(u?.port_ids ?? [])], line_ids: [...(u?.line_ids ?? [])],
 });
 const f = reactive(start());
-const lines = computed(() => app.data!.nodes.filter((n) => n.line_id));
+const lines = computed(openLines);
 const others = (count: number, own: boolean) => count - (own ? 1 : 0);
 
 const save = () => run(async () => {
@@ -67,7 +67,7 @@ const save = () => run(async () => {
     <div class="ports">
       <label v-for="n in lines" :key="n.id" class="port" :class="{ owned: f.line_ids.includes(n.line_id!) }">
         <input v-model="f.line_ids" type="checkbox" :value="n.line_id">
-        <span><b>{{ n.name }}</b><small>共享入口{{ u?.line_ids.includes(n.line_id!) ? " · 当前用户" : " · 可共享" }}{{ others(n.grants, !!u?.line_ids.includes(n.line_id!)) > 0 ? ` · 另有 ${others(n.grants, !!u?.line_ids.includes(n.line_id!))} 个用户` : "" }}</small></span>
+        <span><b>{{ n.line_name ?? n.name }}</b><small>{{ n.line_name ? `节点 ${n.name}` : "共享入口" }}{{ u?.line_ids.includes(n.line_id!) ? " · 当前用户" : " · 可共享" }}{{ others(n.grants, !!u?.line_ids.includes(n.line_id!)) > 0 ? ` · 另有 ${others(n.grants, !!u?.line_ids.includes(n.line_id!))} 个用户` : "" }}</small></span>
       </label>
     </div>
     <div v-if="problem" class="problem" role="alert">{{ problem }}</div>

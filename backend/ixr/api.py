@@ -104,10 +104,12 @@ def overview(request: Request):
             nodes.append({"id": n.id, "name": n.name, "enabled": n.enabled, "address": n.address, "port": n.port,
                           "network": n.params["network"], "tls": n.params["tls"], "probe_port": n.probe_port,
                           "line_id": line.id if line else None, "grants": grants.get(line.id, 0) if line else 0,
+                          "line_name": line.display_name if line else None, "line_order": line.sort_order if line else 0,
                           "status": _status(n, status.get(n.id)),
                           "traffic": moved.get(("node", n.id), 0)})
         ports = [{"id": p.id, "port": p.port, "alias": p.alias, "enabled": p.enabled, "outlet_type": p.outlet_type,
                   "outlet_id": p.outlet_node_id or p.outlet_pool_id, "grants": port_grants.get(p.id, 0),
+                  "sniffing": p.sniffing, "sniff_route_only": p.sniff_route_only,
                   "traffic": moved.get(("port", p.id), 0)}
                  for p in s.scalars(select(Port).where(Port.deleted_at.is_(None)).order_by(Port.port))]
         pools = [{"id": p.id, "name": p.name, "keyword": p.keyword, "is_system": p.is_system, "member_ids": members[p.id],
@@ -199,6 +201,21 @@ class LineIn(BaseModel):
 def line(request: Request, node_id: int, body: LineIn, confirm: bool = False):
     return _change(request, "line_changed", lambda s: manage.set_line(s, node_id, body.enabled, confirm),
                    lambda n: f"{'开通' if body.enabled else '关闭'}线路“{n.name}”")
+
+
+class LineNameIn(BaseModel):
+    name: str
+
+
+@router.put("/lines/{line_id}")
+def rename_line(request: Request, line_id: int, body: LineNameIn):
+    return _change(request, "line_renamed", lambda s: manage.rename_line(s, line_id, body.name),
+                   lambda n: f"修改线路名称，节点“{n.name}”")
+
+
+@router.put("/lines-order")
+def order_lines(request: Request, body: OrderIn):
+    return _change(request, "lines_ordered", lambda s: manage.order_lines(s, body.ids), "调整线路顺序")
 
 
 class ProbeIn(BaseModel):
@@ -343,7 +360,8 @@ def one_user(request: Request, user_id: int):
                 "port_ids": [g.port_id for g in grants if g.kind == "port"],
                 "line_ids": [g.line_id for g in grants if g.kind == "line"],
                 "subscriptions": {f: subscription.url(base, u, f) for f in ("v2ray", "surge")} if base else {},
-                "grants": [{"id": g.id, "target": g.target_name, "kind": g.kind, "total_bytes": g.total_up + g.total_down,
+                "grants": [{"id": g.id, "target": manage.target_name(s, g), "kind": g.kind,
+                            "total_bytes": g.total_up + g.total_down,
                             **links.get(g.id, {})} for g in grants]}
 
 
@@ -422,7 +440,7 @@ def usage_of_user(request: Request, user_id: int):
         rows: dict[tuple, dict[str, Any]] = defaultdict(lambda: {"up": 0, "down": 0, "active": False})
         for g in s.scalars(select(Grant).where(Grant.user_id == user_id).order_by(Grant.id)):
             r = rows[g.kind, g.port_id or g.line_id or g.target_name]
-            r |= {"kind": g.kind, "name": g.target_name, "up": r["up"] + g.total_up, "down": r["down"] + g.total_down,
+            r |= {"kind": g.kind, "name": manage.target_name(s, g), "up": r["up"] + g.total_up, "down": r["down"] + g.total_down,
                   "active": r["active"] or g.active}
         return {"grants": sorted(rows.values(), key=lambda r: -(r["up"] + r["down"]))}
 
