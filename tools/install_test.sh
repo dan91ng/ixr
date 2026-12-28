@@ -51,9 +51,12 @@ cp -r "$pkg" "$work/broken"; printf '#!/bin/sh\nexit 1\n' > "$work/broken/app/bi
 (cd "$work/broken" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 refuses "中途失败：自动撤销，恢复原样" "已撤销" "$work/broken/install.sh" --coexist
 
-out=$("${inst[@]}" 2>&1 </dev/null); rc=$?; check "共存安装" $rc; [ $rc = 0 ] || { echo "$out"; exit 1; }; echo "$out" | sed 's/）：.*/）：<hidden>/'
+# Like a machine without Python 3.13: the package must bring its own.
+out=$(unshare -m sh -c 'mount --bind /bin/false /usr/bin/python3.13 && ! python3 -c 1 2>/dev/null && exec "$@"' - "${inst[@]}" 2>&1 </dev/null); rc=$?
+check "共存安装（系统没有 Python 3.13）" $rc; [ $rc = 0 ] || { echo "$out"; exit 1; }; echo "$out" | sed 's/）：.*/）：<hidden>/'
 password=${out##*：}
 is "两个服务都在运行" systemctl is-active ixr-panel.service ixr-xray.service
+[ "$(readlink /proc/"$(systemctl show -p MainPID --value ixr-panel.service)"/exe)" = /opt/ixr/python/bin/python3.13 ]; check "面板用的是自带的 Python" $?
 is "开机自启" systemctl is-enabled ixr-panel.service ixr-xray.service
 for u in panel xray; do
   who=$(ps -o user= -p "$(systemctl show -p MainPID --value ixr-$u.service)")
