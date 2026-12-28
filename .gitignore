@@ -1,0 +1,12 @@
+docs/deploy.local.md
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+*.db
+*.db-*
+/vendor/
+*.key
+server.toml
+.pytest_cache/
