@@ -1,8 +1,30 @@
 # IXR 1.1
 
-单机 Xray 中转面板。需求见 `docs/spec.md`，自行决定的事项见 `docs/decisions.md`，Xray 实测结果见 `docs/xray-findings.md`。
+单机 Xray 中转面板：用户用 VMess 连到本机，本机按规则、自动选路或固定线路把流量转到远端 VMess 节点。面板负责节点、分流、用户、额度、订阅、检测、统计、通知和备份。
 
-开发（Linux，Python 3.13）：
+后端是 FastAPI 单进程 + SQLite，页面是 Vue 3，用 systemd 运行。1.0 和 1.1 的功能都已完成；还没有做旧系统的数据迁移。
+
+| 文档 | 内容 |
+|---|---|
+| [docs/deploy.md](docs/deploy.md) | 打包、安装、升级、备份恢复、卸载 |
+| [docs/spec.md](docs/spec.md) | 需求规格（已脱敏） |
+| [docs/decisions.md](docs/decisions.md) | 开发中自行决定的事项 |
+| [docs/xray-findings.md](docs/xray-findings.md) | Xray 26.11.9 实测结果 |
+| [docs/legacy-tests.md](docs/legacy-tests.md) | 旧系统测试的去向 |
+
+| 目录 | 内容 |
+|---|---|
+| `backend/ixr/` | 后端；`db/` 数据表，`migrations/` 结构升级，`xray/` 生成和应用配置，`seed/` 初始数据 |
+| `frontend/` | 后台和用户页面 |
+| `deploy/` | 安装、升级、恢复、卸载脚本，服务文件和配置样例 |
+| `tests/` | 自动测试，用真实的 Xray、Nginx 和浏览器 |
+| `tools/` | 跑测试、打包、测试安装包 |
+
+真实的域名、IP、节点、密钥和令牌不能提交。只在本机使用的说明写进 `*.local.md`，Git 会忽略它们。
+
+## 开发
+
+在 Linux 上，用 Python 3.13：
 
     uv venv -p 3.13 .venv && uv pip install -p .venv/bin/python -e 'backend[dev]'
     XRAY_DIR=<Xray 26.11.9 解压目录> .venv/bin/python -m pytest -c backend/pyproject.toml --rootdir . tests
@@ -14,6 +36,8 @@
     bash tools/wsl_test.sh --install   # 另外打安装包，并测试安装、共存、卸载
 
 它需要：用户 `dev`、虚拟环境 `/home/dev/venv`、Node.js 20.19 以上和 npm、`/opt/xray-dev` 里的 Xray 程序和 geo 文件（SHA256 见 `docs/xray-findings.md`）、软件包 `chromium-headless-shell`、`/opt/nginx-dev` 里的 Nginx（`apt-get download nginx` 后用 `dpkg -x` 解压即可，不用安装；放在别处时设置环境变量 `NGINX`）、目录 `/opt/ixr-build`（放打包用的下载文件）。
+
+## 安装和维护
 
 打安装包：`tools/build_release.sh <放下载文件的目录> <输出目录>`，缺少的 Xray 和 Python 会自动下载并核对 SHA256。
 包里带齐了 Python 3.13、依赖和 Xray，服务器上不下载、不编译。解压后：
@@ -38,6 +62,8 @@
     systemctl stop ixr-panel; runuser -u ixr -- /opt/ixr/bin/ixr admin-totp-off; systemctl start ixr-panel
 
 备份在 `/var/lib/ixr/backups/`，用后台设置的备份密码加密；忘记密码就无法恢复。换服务器：先用 `install.sh` 安装，再执行 `restore.sh`。
+
+## 页面和数据库
 
 页面在 `frontend/`（Vue 3 + TypeScript，两个入口：`admin.html` 后台、`portal.html` 用户页面），构建结果放进 `backend/ixr/web/`，不进 Git。
 单独构建：`cd frontend && npm ci --ignore-scripts && npm run build`。

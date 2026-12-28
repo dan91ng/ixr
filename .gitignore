@@ -1,4 +1,13 @@
-docs/deploy.local.md
+# 只留在本机：真实地址、密钥、令牌和安装包
+*.local.md
+.env
+.env.*
+*.pem
+ssh_id_*
+id_rsa*
+*.tar.gz
+*.sha256
+*.bundle
 .venv/
 __pycache__/
 *.pyc

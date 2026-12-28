@@ -9,7 +9,7 @@ src=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd); dst=/home/dev/ixr-next
 install=0; [ "${1:-}" != --install ] || { install=1; shift; }
 if [ "$src" != $dst ]; then
   rsync -a --delete --chmod=D755,F644 --exclude .git --exclude .venv --exclude __pycache__ --exclude '*.egg-info' \
-    --exclude .pytest_cache --exclude .ruff_cache --exclude docs/deploy.local.md \
+    --exclude .pytest_cache --exclude .ruff_cache --exclude '*.local.md' \
     --exclude node_modules --exclude /backend/ixr/web --exclude /frontend/.stamp "$src/" $dst/ || exit 1
   chown -R dev:dev $dst
 fi

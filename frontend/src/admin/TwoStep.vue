@@ -43,7 +43,7 @@ const confirm = () => run(async () => {
 </script>
 
 <template>
-  <div class="card narrow">
+  <div class="card">
     <div class="section-head"><h2>两步验证</h2><span class="status-badge" :class="on ? 'on' : 'off'">{{ on ? "已启用" : "未启用" }}</span></div>
 
     <template v-if="codes.length">

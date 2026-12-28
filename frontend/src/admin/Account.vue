@@ -16,7 +16,8 @@ const save = () => run(async () => {
 <template>
   <section class="section">
     <PageHead title="账号安全" />
-    <form class="card narrow" @submit.prevent="save">
+    <div class="pool-grid">
+    <form class="card" @submit.prevent="save">
       <h2>修改密码</h2>
       <input class="hidden" :value="app.me!.username" autocomplete="username" readonly tabindex="-1" aria-hidden="true">
       <div class="field"><label for="c">当前密码</label><input id="c" v-model="f.current_password" type="password" autocomplete="current-password" required></div>
@@ -26,5 +27,6 @@ const save = () => run(async () => {
       <button class="btn" :disabled="busy">保存新密码</button>
     </form>
     <TwoStep />
+    </div>
   </section>
 </template>

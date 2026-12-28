@@ -15,10 +15,9 @@
 .top { display: none; }
 .top .btn { background: var(--bg); border-color: var(--edge); }
 
-.main { margin-left: var(--wide); padding: 26px 30px 48px; max-width: 1440px; }
+.main { margin-left: var(--wide); padding: 26px 30px 48px; }
 .top-space { margin-top: 16px; }
 .card.flush { padding: 0; overflow: hidden; }
-.card.narrow { max-width: 460px; }
 .pad { padding: 14px 18px; margin: 0; }
 .flash { border-color: transparent; background: var(--ok-bg); color: var(--ok); }
 .flash.warn { background: var(--warn-bg); color: var(--warn); }

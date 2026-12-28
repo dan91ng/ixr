@@ -114,6 +114,12 @@ def apply_now(page):
     said(page, "Xray 已重启生效")
 
 
+def fills(page):
+    """The administrator's pages use the whole width, however wide the screen is."""
+    right = page.evaluate("document.querySelector('.main').getBoundingClientRect().right")
+    assert right == page.evaluate("document.documentElement.clientWidth")
+
+
 def fits(page):
     """Nothing sticks out to the right."""
     assert page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 0
@@ -125,16 +131,17 @@ def test_sign_in_and_every_page(visit):
     expect(page.get_by_role("alert")).to_contain_text("用户名或密码不正确")
     sign_in(page)
     expect(page.locator(".side")).to_contain_text("boss")
-    for size in (1280, 390):
+    for size in (1920, 1280, 390):
         page.set_viewport_size({"width": size, "height": 900})
         for name, route in MENU.items():
             go(page, name)
             expect(page).to_have_url(re.compile(f"#/{route}$"))
             expect(page.locator(".main h1")).to_have_text(name)
             expect(page.locator(".side a.active")).to_have_text(name)
-            assert page.locator(".side").is_visible() == (size == 1280)
+            assert page.locator(".side").is_visible() == (size != 390)
             page.wait_for_load_state("networkidle")
             fits(page)
+            fills(page)
             expect(page.locator(".main .problem, .main .err")).to_have_count(0)
     open_menu(page)
     page.get_by_role("link", name="账号安全").click()

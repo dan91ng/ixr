@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import PASSWORD, sign_in
-from ixr import audit, manage, monitor, notify, secret
+from ixr import api, audit, manage, monitor, notify, secret
 from ixr.app import create_app
 from ixr.db.models import Alert, AuditLog, Job, Node, NodeStatus, NodeTest, Pool, StoredSecret, User
 from ixr.manage import NodeIn, UserIn
@@ -91,6 +91,21 @@ def set_state(db, bot, state, *ids):
 
 def add_tests(s, bot, i, ok, pool=None, times=3):
     s.add_all(NodeTest(node_id=i, pool_id=pool, at=bot.now[0], ok=ok, ms=20 if ok else None) for _ in range(times))
+
+
+def test_availability_counts_every_test(cfg, db, monkeypatch):
+    monkeypatch.setattr(api, "utcnow", lambda: NOW)
+    with db.write() as s:
+        good, mixed = (n.id for n in nodes(s, cfg, "good", "mixed"))
+        for minutes, second in ((5, True), (15, False), (65, True), (75, True), (85, False), (95, False), (60 * 30, False)):
+            for i, ok in ((good, True), (mixed, second)):
+                s.add(NodeTest(node_id=i, at=NOW - timedelta(minutes=minutes), ok=ok, ms=20 if ok else None))
+        # The node is not to blame for this one.
+        s.add(NodeTest(node_id=good, at=NOW - timedelta(minutes=1), ok=False, doubtful=True))
+    with db.read() as s:
+        got = api._tests(s)
+    assert (got[good]["count"], got[good]["rate"]) == (6, 100) and got[good]["hours"][-3:] == [1, 1, None]
+    assert (got[mixed]["count"], got[mixed]["rate"]) == (6, 50) and got[mixed]["hours"][-3:] == [0.5, 0.5, None]
 
 
 def test_a_node_that_goes_and_comes_back(cfg, db, bot, telegram):
