@@ -1,0 +1,23 @@
+# IXR 启动参数。只放“没有它就启动不了”或“换服务器才会变”的内容，业务设置都在后台。
+
+[panel]
+listen_host = "127.0.0.1"
+listen_port = 13198
+# 监听非本机地址时必填：前面那层代理的 IP 或网段。
+trusted_proxies = []
+# 还不知道代理 IP 时临时设为 true：拒绝所有请求，只在日志里记录连接来源。
+discover_proxy = false
+
+[storage]
+data_dir = "/var/lib/ixr"
+backup_dir = "/var/lib/ixr/backups"
+secret_key_file = "/etc/ixr/secret.key"
+
+[log]
+level = "info"
+
+[xray]
+binary = "/opt/ixr/bin/xray"
+config = "/etc/ixr/xray/config.json"
+service = "ixr-xray.service"
+api = "127.0.0.1:10086"

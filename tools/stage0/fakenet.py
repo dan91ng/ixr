@@ -4,7 +4,7 @@ Every server says who it is, so a reply proves which way the traffic went:
   node1..node3  traffic left through that landing node
   direct@<ip>   traffic left the relay itself (a leak, unless the test wants it)
 """
-import asyncio, json, ssl, sys, time
+import asyncio, json, sys, time
 from dnslib import DNSRecord, RR, A, AAAA, QTYPE
 
 LOG = open(sys.argv[1], "a", buffering=1)

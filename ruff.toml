@@ -1,0 +1,10 @@
+line-length = 130
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "I", "B", "UP", "S", "DTZ"]
+
+[lint.per-file-ignores]
+"backend/ixr/migrations/versions/*" = ["E501"]
+"tests/*" = ["S"]
+"tools/*" = ["E", "S", "I", "B", "UP", "DTZ"]

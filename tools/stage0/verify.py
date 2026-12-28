@@ -1,5 +1,5 @@
 """Stage 0: check the spec's assumptions against a real Xray. Started by run.sh."""
-import copy, datetime, ipaddress, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time, uuid
+import datetime, ipaddress, json, os, pathlib, re, socket, struct, subprocess, sys, threading, time, uuid
 
 OUT = pathlib.Path(os.environ["OUT"])
 XDIR = pathlib.Path(os.environ["XRAY_DIR"])
