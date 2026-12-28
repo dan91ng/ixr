@@ -40,6 +40,8 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# Refuse instead of kill: older systemd versions do not list newer calls, and programs then use the older ones.
+SystemCallErrorNumber=ENOSYS
 
 [Install]
 WantedBy=multi-user.target

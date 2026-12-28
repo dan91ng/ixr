@@ -5,7 +5,7 @@ CONF=/etc/ixr
 UNITS="ixr-panel.service ixr-xray.service"
 UNIT_DIR=/etc/systemd/system
 POLKIT=/etc/polkit-1/rules.d/50-ixr.rules
-OLD_UNITS="xray.service nginx.service ixr-health-check.timer ixr-usage-stats.timer ssh.service"
+OLD_UNITS="xray.service nginx.service ixr-health-check.timer ixr-usage-stats.timer ssh.service sshd.service"
 
 say() { printf '%s\n' "$*"; }
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }

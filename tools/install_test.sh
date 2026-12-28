@@ -50,6 +50,12 @@ refuses "端口被占用：拒绝且无改动" "13199" "${inst[@]}" --port 13199
 copy "$work/tampered"; echo >> "$work/tampered/app/bin/ixr"
 refuses "安装包被改动：拒绝且无改动" "安装包" "$work/tampered/install.sh" --coexist
 
+system() {  # name, words, os-release: pretends to be another system
+  printf '%s\n' "$3" > "$work/os"; refuses "$1" "$2" unshare -m sh -c 'mount --bind "$0" "$(readlink -f /etc/os-release)" && exec "$@"' "$work/os" "$pkg/install.sh" --coexist --port 13199
+}
+system "不支持的系统：拒绝且无改动" "只支持" $'ID="centos"\nVERSION_ID="9"'
+system "CentOS 8 通过系统检查" "端口 13199 已被占用" $'ID="centos"\nVERSION_ID="8"'
+
 refuses "没有安装过的机器不能升级" "没有找到已安装的" "$pkg/upgrade.sh"
 
 # A package whose Xray cannot start: everything has to be undone.

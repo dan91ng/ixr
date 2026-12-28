@@ -21,7 +21,9 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 pkg=$work/ixr-$version; mkdir -p "$pkg/app/bin" "$out"
 tar -xzf "$tgz" -C "$pkg/app"
 py=$pkg/app/python; python=$py/bin/python3.13
+# Builds for glibc 2.28 and older, so that the package also runs on CentOS 8.
 "$python" -m pip install -q --disable-pip-version-check --no-compile --only-binary :all: --require-hashes \
+  --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 --python-version 3.13 --implementation cp \
   -r "$root/backend/requirements.lock" --target "$pkg/app/site"
 cp -r "$root/backend" "$work/src"
 # The pages: compiled here, so the server needs no Node.js.
@@ -31,6 +33,12 @@ mkdir "$work/frontend"; tar -C "$root/frontend" --exclude node_modules --exclude
 [ -f "$work/src/ixr/web/admin.html" ] && [ -f "$work/src/ixr/web/portal.html" ]
 "$python" -m pip install -q --disable-pip-version-check --no-compile --no-deps --target "$pkg/app/site" "$work/src"
 rm -rf "$pkg/app/site/bin"
+"$python" - "$pkg/app" <<'EOF'
+import pathlib, re, sys
+bad = [str(f) for f in pathlib.Path(sys.argv[1]).rglob("*") if f.is_file() and f.open("rb").read(4) == b"\x7fELF"
+       and max((int(x) for x in re.findall(rb"GLIBC_2\.(\d+)", f.read_bytes())), default=0) > 28]
+sys.exit("these files need a newer glibc than 2.28: " + ", ".join(bad) if bad else 0)
+EOF
 # The panel needs neither pip nor the windows, tests and headers of Python.
 if ldd "$python" | grep -q libpython; then echo "this Python needs its shared library, look at the clean-up below" >&2; exit 1; fi
 find "$py/bin" -mindepth 1 ! -name python3.13 -delete

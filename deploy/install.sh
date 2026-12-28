@@ -35,12 +35,19 @@ fi
 # ---------- checks: nothing is changed up to the line "changes start here" ----------
 [ "$(id -u)" = 0 ] || die "请用 root 运行"
 . /etc/os-release
-[ "${ID:-}" = debian ] && { [ "${VERSION_ID:-}" = 12 ] || [ "${VERSION_ID:-}" = 13 ]; } || die "只支持 Debian 12 和 13"
+case ${ID:-}-${VERSION_ID:-} in
+  debian-12|debian-13) packages="iproute2 coreutils polkitd passwd util-linux" ;;
+  centos-8*) packages="iproute coreutils polkit shadow-utils util-linux" ;;
+  *) die "只支持 Debian 12、13 和 CentOS 8" ;;
+esac
+[ "$(getenforce 2>/dev/null || true)" != Enforcing ] || die "SELinux 处于强制模式，没有在这种环境下测试过，没有改动任何内容"
 [ "$(uname -m)" = x86_64 ] || die "只支持 amd64"
 [ -d /run/systemd/system ] || die "需要 systemd"
 missing=()
-for need in ss:iproute2 paste:coreutils pkaction:polkitd useradd:passwd; do
-  command -v "${need%%:*}" >/dev/null || missing+=("${need##*:}")
+read -ra packages <<<"$packages"
+commands=(ss paste pkaction useradd runuser)
+for i in "${!commands[@]}"; do
+  command -v "${commands[$i]}" >/dev/null || missing+=("${packages[$i]}")
 done
 [ ${#missing[@]} = 0 ] || die "缺少系统软件包：${missing[*]}。请先自行安装，本脚本不会代为安装"
 [[ $port =~ ^[0-9]+$ ]] || die "端口必须是数字"
