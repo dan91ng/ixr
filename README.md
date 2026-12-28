@@ -20,11 +20,18 @@
 
     ./install.sh [--coexist] [--public-url ...] [--entry-address ...] [--admin 用户名] [--listen ...] [--trusted-proxy ... | --discover-proxy]
     ./upgrade.sh                       # 升级已安装的 IXR，失败自动退回；Xray 不重启
+    /opt/ixr/restore.sh 备份文件        # 从备份恢复数据库；会先验证，失败自动退回
     /opt/ixr/uninstall.sh [--purge]    # 默认保留数据库；--purge 连数据一起删除
 
 忘记管理员密码（会生成新密码并显示一次；加 `--username 名字` 可以同时改用户名）：
 
     systemctl stop ixr-panel; runuser -u ixr -- /opt/ixr/bin/ixr admin-password; systemctl start ixr-panel
+
+手机丢了、恢复码也没有时，停用两步验证：
+
+    systemctl stop ixr-panel; runuser -u ixr -- /opt/ixr/bin/ixr admin-totp-off; systemctl start ixr-panel
+
+备份在 `/var/lib/ixr/backups/`，用后台设置的备份密码加密；忘记密码就无法恢复。换服务器：先用 `install.sh` 安装，再执行 `restore.sh`。
 
 页面在 `frontend/`（Vue 3 + TypeScript，两个入口：`admin.html` 后台、`portal.html` 用户页面），构建结果放进 `backend/ixr/web/`，不进 Git。
 单独构建：`cd frontend && npm ci --ignore-scripts && npm run build`。

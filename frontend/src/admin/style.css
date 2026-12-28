@@ -124,6 +124,7 @@ h4 { margin: 14px 0 10px; font-size: 15px; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 .usage-table { min-width: 760px; }
+.usage-table.short { min-width: 560px; }
 .user-table { min-width: 1080px; }
 .outlet-table { min-width: 1180px; }
 .usage-table .user-identity .wrap { white-space: normal; max-width: 220px; }
@@ -171,3 +172,10 @@ dialog h3 { margin-bottom: 14px; }
 
 .pool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0 16px; align-items: start; }
 .save-bar { position: sticky; bottom: 12px; }
+.qr { display: block; width: min(240px, 100%); margin: 12px auto; border: 1px solid var(--line); border-radius: 12px; }
+.codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 0; padding: 0; list-style: none; font: 14px/1.6 ui-monospace, Consolas, monospace; }
+.link-row.secret { grid-template-columns: minmax(0, 1fr) auto; margin-top: 10px; }
+.box .link { width: 100%; }
+td.wrap { overflow-wrap: anywhere; min-width: 120px; }
+td.detail { min-width: 280px; font-size: 13px; line-height: 1.6; }
+a.btn { text-align: center; }

@@ -3,7 +3,10 @@ import { type Component, computed, onMounted, onUnmounted, reactive, ref } from 
 import { ApiError, api, bytes, messageOf } from "../shared";
 import Account from "./Account.vue";
 import AddPort from "./AddPort.vue";
+import Audit from "./Audit.vue";
+import Backups from "./Backups.vue";
 import Dashboard from "./Dashboard.vue";
+import DnsServers from "./DnsServers.vue";
 import Modal from "./Modal.vue";
 import Outlets from "./Outlets.vue";
 import Pools from "./Pools.vue";
@@ -16,13 +19,13 @@ import { app, applyNow, load, useAction } from "./state";
 
 const PAGES: Record<string, Component> = {
   dashboard: Dashboard, usage: Usage, outlets: Outlets, ports: Ports, pools: Pools, "add-port": AddPort, users: Users,
-  settings: Settings, versions: Revisions, account: Account,
+  settings: Settings, versions: Revisions, account: Account, dns: DnsServers, audit: Audit, backups: Backups,
 };
 const MENU: [string, [string, string][]][] = [
   ["运行概览", [["dashboard", "线路总览"], ["usage", "流量统计"]]],
-  ["线路配置", [["outlets", "统一出口管理"], ["ports", "IXR 端口路由"], ["pools", "IXR 自动出口池"], ["add-port", "新增 IXR 端口"]]],
+  ["线路配置", [["outlets", "统一出口管理"], ["ports", "IXR 端口路由"], ["pools", "IXR 自动出口池"], ["add-port", "新增 IXR 端口"], ["dns", "DNS 服务器"]]],
   ["用户管理", [["users", "用户与配额"]]],
-  ["系统", [["settings", "系统设置"], ["versions", "配置版本"]]],
+  ["系统", [["settings", "系统设置"], ["versions", "配置版本"], ["audit", "操作记录"], ["backups", "备份"]]],
 ];
 
 const route = ref("dashboard");
@@ -37,7 +40,8 @@ readRoute();
 
 const loading = ref(true);
 const problem = ref("");
-const login = reactive({ username: "", password: "" });
+const login = reactive({ username: "", password: "", code: "" });
+const second = ref(false); // the password was right, now the code
 const { busy, run } = useAction();
 const applying = useAction();
 const top = computed(() => {
@@ -55,14 +59,17 @@ async function open() {
     loading.value = false;
   }
 }
+function startOver() { second.value = false; problem.value = login.password = login.code = ""; }
 const signIn = () => run(async () => {
   try {
     await api("POST", "/auth/admin/login", login);
   } catch (e) {
     problem.value = messageOf(e);
+    if (e instanceof ApiError && e.code === "code_needed") { second.value = true; problem.value = ""; }
+    login.code = "";
     return;
   }
-  login.password = "";
+  startOver();
   await open();
 }, true);
 async function signOut() {
@@ -81,9 +88,16 @@ onUnmounted(() => removeEventListener("hashchange", readRoute));
     <form class="box" @submit.prevent="signIn">
       <h1>线路管理</h1>
       <div v-if="problem" class="err" role="alert">{{ problem }}</div>
-      <label for="u">用户名</label><input id="u" v-model="login.username" autocomplete="username" required autofocus>
-      <label for="p">密码</label><input id="p" v-model="login.password" type="password" autocomplete="current-password" required>
+      <template v-if="!second">
+        <label for="u">用户名</label><input id="u" v-model="login.username" autocomplete="username" required autofocus>
+        <label for="p">密码</label><input id="p" v-model="login.password" type="password" autocomplete="current-password" required>
+      </template>
+      <template v-else>
+        <label for="s">验证码</label><input id="s" v-model.trim="login.code" autocomplete="one-time-code" required @vue:mounted="({ el }: any) => el.focus()">
+        <p class="hint">打开手机验证器，输入 6 位数字。手机不在身边时，可以输入一个恢复码。</p>
+      </template>
       <button class="btn" :disabled="busy">{{ busy ? "正在登录…" : "登录" }}</button>
+      <button v-if="second" type="button" class="user-entry link" @click="startOver">返回</button>
       <a class="user-entry" href="/">线路服务中心</a>
     </form>
   </div>
@@ -106,13 +120,15 @@ onUnmounted(() => removeEventListener("hashchange", readRoute));
         <div class="side-pill">用户 <b>{{ app.data.user_count }}</b></div>
         <div class="side-pill">总使用量 <b>{{ bytes(app.data.traffic) }}</b></div>
         <div v-if="top" class="side-pill">最常用 <b>{{ top }}</b></div>
-        <div class="side-actions"><a class="side-action" :class="{ active: route === 'account' }" href="#/account">修改密码</a><button type="button" class="side-action logout" @click="signOut">退出登录</button></div>
+        <div class="side-actions"><a class="side-action" :class="{ active: route === 'account' }" href="#/account">账号安全</a><button type="button" class="side-action logout" @click="signOut">退出登录</button></div>
         <div class="version">{{ app.me.username }} · {{ app.me.version }}</div>
       </div>
     </aside>
     <main class="main">
       <div v-if="app.data.problem" class="card flash err" role="alert"><div class="section-head"><b>{{ app.data.problem }}</b><button type="button" class="btn" :disabled="applying.busy.value" @click="applying.run(applyNow)">重新应用</button></div></div>
       <div v-if="app.data.waiting && !app.data.job" class="card flash warn" role="status"><div class="section-head"><b>有 {{ app.data.waiting }} 项修改已保存但还没有生效，应用时现有连接会断开几秒。</b><button type="button" class="btn" :disabled="applying.busy.value" @click="applying.run(applyNow)">立即应用</button></div></div>
+      <div v-if="app.data.backup.problem && route !== 'backups'" class="card flash err" role="alert"><div class="section-head"><b>{{ app.data.backup.problem }}</b><a class="btn" href="#/backups">查看</a></div></div>
+      <div v-else-if="!app.data.backup.ready && route !== 'backups'" class="card flash warn" role="status"><div class="section-head"><b>还没有设置备份密码，现在没有自动备份。</b><a class="btn" href="#/backups">去设置</a></div></div>
       <component :is="PAGES[route]" :argument="argument" />
     </main>
   </div>

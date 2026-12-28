@@ -266,7 +266,7 @@ def test_records_say_what_changed_but_no_secrets(cfg, db):
             manage.set_line(s, n.id, True, False)
             u = manage.save_user(s, UserIn(username="alice", password=PASSWORD, line_ids=[1]))
         text = str(changes)
-        assert {c["table"] for c in changes} == {"nodes", "settings", "users", "grants"}
+        assert {c["table"] for c in changes} == {"nodes", "settings", "users", "grants", "lines"}
         secrets = (UID, PASSWORD, u.sub_token, u.password_hash, s.scalar(select(Grant.uuid)))
         assert not any(x in text for x in secrets)
         with manage.auth.audit.watch(s) as changes:

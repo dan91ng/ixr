@@ -1,6 +1,7 @@
 """From the admin interface to a working connection, with the real Xray 26.11.9 and three fake landing nodes."""
 import base64
 import json
+import os
 import re
 import socket
 import subprocess
@@ -60,12 +61,16 @@ class Panel:
         return base64.b64decode(r.text).decode().split("\n")
 
 
+# Two Xrays can listen on the same port, and the system then shares the connections out between them. So tests that run at
+# the same time need probe ports of their own; not the default range, which the installation test on this machine uses.
+PROBE = 23200 + 50 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
+
+
 @pytest.fixture
 def panel(cfg, db, admin, tmp_path):
     with db.write() as s:  # plain http: the fake nodes' servers answer the latency probe themselves
         store.put(s, {"route.probe_url": "http://probe.example.com/generate_204", "route.probe_interval": 10,
-                      # Not the default range: the installation test may be running on the same machine.
-                      "entry.probe_port_first": 23200, "entry.probe_port_last": 23999,
+                      "entry.probe_port_first": PROBE, "entry.probe_port_last": PROBE + 49,
                       "security.subscription_per_minute": 600}, "test")
     cfg = cfg.model_copy(update={
         "xray": cfg.xray.model_copy(update={"binary": XRAY, "api": f"127.0.0.1:{free_port()}"})})
@@ -175,6 +180,38 @@ def test_rules_through_the_interface(ready, clients):
     r = ready("POST", "/rules", rule("x", ips="geoip:nowhere", outlet_type="block"), status=409)
     assert "NOWHERE" in r["error"]["message"].upper()
     assert ready("DELETE", f"/pools/{pool}", status=409)["error"]["code"] == "in_use"
+
+
+def test_dns_servers_through_the_interface(ready, clients):
+    """Users' DNS queries are answered by the first server of the list, asked through its own outlet."""
+    names = iter(range(1000))
+
+    def resolve(c):
+        """A new name each time, because Xray remembers answers. Returns the last part of the address: the node."""
+        name = b"".join(bytes([len(x)]) + x for x in (b"q%d" % next(names), b"example", b"org")) + b"\0"
+        query = b"\x12\x34\1\0\0\1" + bytes(6) + name + b"\0\1\0\1"
+        try:
+            with c.open(MAIN, port=53, timeout=3) as s:
+                s.sendall(len(query).to_bytes(2) + query)
+                answer = s.recv(4096)
+            return answer[-1] if answer[-4:-1] == bytes([203, 0, 113]) else None
+        except OSError:
+            return None
+    ids = {n: ready("POST", "/dns", {"address": f"tcp://11.22.8.{n}:53", "outlet_type": "node",
+                                     "outlet_id": ready.nodes[n]})["id"] for n in (2, 3)}
+    rest = [d["id"] for d in ready.overview["dns"] if d["id"] not in ids.values()]
+    assert ready("PUT", "/dns-order", {"ids": [ids[2], ids[3], *rest]})["applied"] == "restart"
+    c = clients(ready.links(ready.alice))
+    assert until(lambda: resolve(c)) == 2
+    ready("PUT", "/dns-order", {"ids": [ids[3], ids[2], *rest]})
+    assert until(lambda: resolve(c)) == 3
+    # All kinds of addresses are accepted by the real Xray, and a server for certain names only is not asked for others.
+    ready("PUT", f"/dns/{ids[3]}", {"address": "https://dns.example.com:8443/q?a=1", "domains": "domain:dn42",
+                                    "skip_fallback": True, "outlet_type": "node", "outlet_id": ready.nodes[3]})
+    ready("POST", "/dns", {"address": "2001:db8::1", "outlet_id": 1})
+    assert until(lambda: resolve(c)) == 2
+    ready("DELETE", f"/dns/{ids[3]}")
+    assert ids[3] not in [d["id"] for d in ready.overview["dns"]]
 
 
 def test_measuring_through_the_nodes(ready, landing):

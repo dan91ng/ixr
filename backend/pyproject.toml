@@ -1,6 +1,6 @@
 [project]
 name = "ixr"
-version = "1.0.0.dev5"
+version = "1.0.0.dev6"
 requires-python = ">=3.13"
 dependencies = [
   "fastapi==0.169.1",
@@ -10,6 +10,7 @@ dependencies = [
   "pydantic==2.14.4",
   "argon2-cffi==25.1.0",
   "bcrypt==5.1.0",
+  "cryptography==51.0.1",
 ]
 
 [project.optional-dependencies]

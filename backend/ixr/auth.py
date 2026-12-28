@@ -6,7 +6,8 @@ import math
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -16,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from ixr import audit, passwords
+from ixr import audit, passwords, totp
 from ixr.audit import Actor
 from ixr.db.models import Admin, LoginSession, User
 from ixr.db.types import utcnow
@@ -94,32 +95,43 @@ def _find(s: Session, role: str, name: str) -> Person | None:
     return s.scalar(select(User).where(User.username == name, User.deleted_at.is_(None), User.kind == "normal"))
 
 
-def check_password(request: Request, role: str, name: str, password: str, *, wrong: ApiError, action: str) -> Person:
-    """The person, if the password is right. Wrong ones are counted, here and when changing a password alike."""
-    st, ip = request.app.state, request.state.client_ip
-    keys = [(role, name.casefold()), ("ip", _address(ip))]
+@contextmanager
+def _attempt(request: Request, *keys: tuple) -> Iterator[Callable[[], None]]:
+    """For one try at a password or code. Call what it gives if the try was wrong. The first key is the account."""
+    st = request.app.state
 
     def refuse_if_locked():
         if seconds := st.limiter.wait(*keys):
             raise ApiError(429, "too_many_attempts", f"尝试次数过多，请 {math.ceil(seconds / 60)} 分钟后再试")
+
+    def wrong():
+        with st.db.read() as s:
+            conf = store.get_many(s, ["security.login_account_limit", "security.login_ip_limit", "security.login_window",
+                                      "security.login_lock"])
+        for key, most in zip(keys, (conf["security.login_account_limit"], conf["security.login_ip_limit"]), strict=True):
+            st.limiter.failed(key, most, conf["security.login_window"], conf["security.login_lock"])
     refuse_if_locked()
     # One at a time: otherwise many tries sent together would all pass before the first failure is counted.
     if not st.login_lock.acquire(timeout=10):
         raise ApiError(503, "busy", "登录请求太多，请稍后再试")
     try:
         refuse_if_locked()
-        with st.db.read() as s:
-            person = _find(s, role, name)
-            conf = store.get_many(s, ["security.login_account_limit", "security.login_ip_limit", "security.login_window",
-                                      "security.login_lock"])
-        if passwords.verify(person.password_hash if person else None, password):
-            st.limiter.forget(keys[0])
-            return person
-        window, lock = conf["security.login_window"], conf["security.login_lock"]
-        st.limiter.failed(keys[0], conf["security.login_account_limit"], window, lock)
-        st.limiter.failed(keys[1], conf["security.login_ip_limit"], window, lock)
+        yield wrong
     finally:
         st.login_lock.release()
+
+
+def check_password(request: Request, role: str, name: str, password: str, *, wrong: ApiError, action: str) -> Person:
+    """The person, if the password is right. Wrong ones are counted, here and when changing a password alike."""
+    st, ip = request.app.state, request.state.client_ip
+    account = role, name.casefold()
+    with _attempt(request, account, ("ip", _address(ip))) as failed:
+        with st.db.read() as s:
+            person = _find(s, role, name)
+        if passwords.verify(person.password_hash if person else None, password):
+            st.limiter.forget(account)
+            return person
+        failed()
     with st.db.write() as s:
         # A name that does not exist is not written down: people type their password into the wrong field.
         who = Actor(role if person else "anonymous", person.username if person else "不存在的账号", None, ip)
@@ -127,17 +139,41 @@ def check_password(request: Request, role: str, name: str, password: str, *, wro
     raise wrong
 
 
-def sign_in(request: Request, role: str, name: str, password: str) -> JSONResponse:
+def check_code(request: Request, admin: Admin, typed: str, *, wrong: ApiError, action: str) -> str:
+    """The second step. Its failures are counted apart: a right password must not give back tries at the code."""
+    st, ip = request.app.state, request.state.client_ip
+    account = "code", admin.id
+    with _attempt(request, account, ("ip", _address(ip))) as failed:
+        with st.db.write() as s:
+            kind = totp.use(s, st.master_key(), s.get_one(Admin, admin.id), typed)
+        if kind:
+            st.limiter.forget(account)
+            return kind
+        failed()
+    with st.db.write() as s:
+        audit.record(s, Actor(ADMIN, admin.username, None, ip), action, admin, success=False)
+    raise wrong
+
+
+def sign_in(request: Request, role: str, name: str, password: str, code: str = "") -> JSONResponse:
     check_origin(request)
     db = request.app.state.db
     wrong = ApiError(401, "wrong_login", "用户名或密码不正确")
     person = check_password(request, role, name.strip(), password, wrong=wrong, action=f"{role}_login_failed")
+    second = None
+    if role == ADMIN and person.totp_enabled:
+        if not code.strip():
+            raise ApiError(401, "code_needed", "请输入验证码", "code")
+        second = check_code(request, person, code, wrong=ApiError(401, "wrong_code", "验证码不正确，或已经用过", "code"),
+                            action="admin_code_refused")
     fresh = passwords.hash_password(password) if passwords.outdated(person.password_hash) else None
     token, now = secrets.token_urlsafe(32), utcnow()
     with db.write() as s:
         row = s.get(type(person), person.id)
         if row is None or row.password_version != person.password_version:
             raise wrong  # changed a moment ago
+        if role == ADMIN and row.totp_enabled and second is None:
+            raise wrong
         if fresh:
             row.password_hash = fresh
         if role == USER:
@@ -146,7 +182,8 @@ def sign_in(request: Request, role: str, name: str, password: str) -> JSONRespon
         s.execute(delete(LoginSession).where(LoginSession.expires_at <= now))
         s.add(LoginSession(token_hash=_hash(token), password_version=row.password_version, csrf_token=secrets.token_hex(16),
                            ip=request.state.client_ip, expires_at=now + timedelta(hours=hours), **{f"{role}_id": row.id}))
-        audit.record(s, Actor(role, row.username, row.id, request.state.client_ip), f"{role}_login", row)
+        audit.record(s, Actor(role, row.username, row.id, request.state.client_ip), f"{role}_login", row,
+                     **({"with": second} if second else {}))
     response = JSONResponse({"ok": True})
     response.set_cookie(COOKIE[role], token, max_age=hours * 3600, httponly=True, samesite="lax",
                         secure=request.headers.get("x-forwarded-proto", "") == "https")
@@ -232,6 +269,10 @@ class LoginIn(BaseModel):
     password: str
 
 
+class AdminLoginIn(LoginIn):
+    code: str = ""  # with two-step sign-in: from the app, or a recovery code
+
+
 def _sign_out(request: Request, role: str) -> JSONResponse:
     check_origin(request)
     if token := request.cookies.get(COOKIE[role]):
@@ -248,9 +289,9 @@ def _too_long(body: LoginIn) -> None:
 
 
 @router.post("/admin/login")
-def admin_login(request: Request, body: LoginIn):
+def admin_login(request: Request, body: AdminLoginIn):
     _too_long(body)
-    return sign_in(request, ADMIN, body.username, body.password)
+    return sign_in(request, ADMIN, body.username, body.password, body.code[:100])
 
 
 @router.post("/admin/logout")

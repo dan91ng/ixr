@@ -8,7 +8,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from ixr import __version__, audit, auth, config, logs, passwords, secret
+from ixr import __version__, audit, auth, backup, config, logs, passwords, secret, totp
 from ixr.db import lifecycle
 from ixr.db.engine import DatabaseError
 from ixr.db.models import Admin
@@ -56,6 +56,30 @@ def cmd_admin_password(cfg, args):
     print(password)
 
 
+def cmd_admin_totp_off(cfg, _):
+    with lifecycle.exclusive(cfg):
+        db = lifecycle.open_database(cfg)
+        try:
+            with db.write() as s:
+                admins = s.scalars(select(Admin).where(Admin.totp_enabled)).all()
+                for admin in admins:
+                    totp.switch_off(s, admin)
+                    audit.record(s, audit.Actor("system", "服务器命令"), "admin_totp_off", admin)
+        finally:
+            db.close()
+    print("已停用两步验证，现在只用密码就能登录" if admins else "没有启用两步验证")
+
+
+def cmd_restore_prepare(cfg, args):
+    password = sys.stdin.readline().rstrip("\r\n")
+    for note in backup.prepare_restore(cfg, args.file, password):
+        print(note)
+
+
+def cmd_restore_commit(cfg, _):
+    print(backup.commit_restore(cfg) or "")
+
+
 def cmd_check(cfg, _):
     secret.load(cfg.storage.secret_key_file)
     lifecycle.open_database(cfg).close()
@@ -90,6 +114,12 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("--username", help="同时改用这个用户名")
     c.add_argument("--if-missing", action="store_true", help="已有管理员时什么都不做")
     c.set_defaults(run=cmd_admin_password)
+    sub.add_parser("admin-totp-off", help="停用管理员的两步验证（先停止面板）").set_defaults(run=cmd_admin_totp_off)
+    c = sub.add_parser("restore-prepare", help="验证备份并准备好，不改动现在的数据库；密码从标准输入读取。请用 restore.sh")
+    c.add_argument("file", type=Path)
+    c.set_defaults(run=cmd_restore_prepare)
+    c = sub.add_parser("restore-commit", help="换上准备好的数据库（先停止面板）；输出原数据库现在的位置")
+    c.set_defaults(run=cmd_restore_commit)
     sub.add_parser("check", help="检查配置文件和数据库").set_defaults(run=cmd_check)
     args = p.parse_args(argv)
     try:

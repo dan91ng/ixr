@@ -7,7 +7,8 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
-from ixr import api, auth, errors, portal, subscription
+from ixr import api, auth, errors, portal, secret, subscription, system
+from ixr.backup import Backups
 from ixr.config import ServerConfig
 from ixr.db import lifecycle
 from ixr.monitor import Monitor
@@ -50,11 +51,14 @@ def create_app(cfg: ServerConfig, service: Service | None = None):
             db = app.state.db = lifecycle.open_database(cfg)
             applier = app.state.applier = Applier(cfg, db, service)
             monitor = app.state.monitor = Monitor(db, applier)
+            backups = app.state.backups = Backups(cfg, db)
             applier.start()
             monitor.start()
+            backups.start()
             try:
                 yield
             finally:
+                backups.close()
                 monitor.close()
                 applier.close()
                 db.close()
@@ -63,8 +67,10 @@ def create_app(cfg: ServerConfig, service: Service | None = None):
     app.state.cfg = cfg
     app.state.sub_limit = subscription.RateLimit()
     app.state.limiter, app.state.login_lock = auth.Limiter(), threading.Lock()
+    app.state.master_key = lambda: secret.load(cfg.storage.secret_key_file)
+    app.state.totp_waiting = {}  # keys that were shown but not confirmed yet: session -> (key, until)
     errors.install(app)
-    for r in (subscription.router, auth.router, api.router, portal.router):
+    for r in (subscription.router, auth.router, api.router, system.router, portal.router):
         app.include_router(r)
 
     @app.get("/api/health")

@@ -14,11 +14,12 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ixr import __version__, audit, auth, manage, monitor, revisions, routing, subscription, traffic, vmess
+from ixr import __version__, audit, auth, manage, monitor, revisions, routing, subscription, system, totp, traffic, vmess
 from ixr.auth import PasswordIn
 from ixr.db.models import (
     Admin,
     ConfigRevision,
+    DnsServer,
     Grant,
     Job,
     Line,
@@ -34,13 +35,12 @@ from ixr.db.models import (
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, PortIn, UserIn
-from ixr.routing import OrderIn, PoolIn, RuleIn
+from ixr.routing import DnsIn, OrderIn, PoolIn, RuleIn
 from ixr.settings import store
 from ixr.settings.registry import GROUPS, SETTINGS
 from ixr.xray.render import user_status
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(auth.admin_only)])
-SHOWN_SETTINGS = [k for k, spec in SETTINGS.items() if spec.group != "backup"]  # there are no backups yet
 
 
 def _change(request: Request, action: str, work, summary) -> JSONResponse:
@@ -65,9 +65,11 @@ def _change(request: Request, action: str, work, summary) -> JSONResponse:
 def me(request: Request):
     with request.app.state.db.read() as s:
         conf = store.get_many(s, ["system.panel_name", "system.timezone", "system.monitor_url", "security.password_min"])
+        codes = totp.recovery_codes_left(s, request.state.person)
     return {"username": request.state.person.username, "csrf": request.state.session.csrf_token, "version": __version__,
             "panel_name": conf["system.panel_name"], "timezone": conf["system.timezone"],
-            "monitor_url": conf["system.monitor_url"], "password_min": conf["security.password_min"]}
+            "monitor_url": conf["system.monitor_url"], "password_min": conf["security.password_min"],
+            "totp": request.state.person.totp_enabled, "recovery_codes": codes}
 
 
 @router.post("/password")
@@ -114,12 +116,16 @@ def overview(request: Request):
                   "domains": r.domains, "ips": r.ips, "outlet_type": r.outlet_type,
                   "outlet_id": r.outlet_node_id or r.outlet_pool_id, "outlet_ip": r.outlet_ip}
                  for r in s.scalars(select(Rule).order_by(Rule.sort_order, Rule.id))]
-        values = store.get_many(s, SHOWN_SETTINGS)
+        dns = [{"id": d.id, "address": d.address, "domains": d.domains, "skip_fallback": d.skip_fallback, "enabled": d.enabled,
+                "outlet_type": d.outlet_type, "outlet_id": d.outlet_node_id or d.outlet_pool_id}
+               for d in s.scalars(select(DnsServer).order_by(DnsServer.sort_order, DnsServer.id))]
+        values = store.get_all(s)
+        backup = system.backup_state(request, s)
         users = s.scalar(select(func.count()).select_from(User).where(User.deleted_at.is_(None), User.kind == "normal"))
         waiting = revisions.pending(s)
         job = s.scalar(select(Job.id).where(Job.queue == "config", Job.state.in_(("queued", "running"))).order_by(Job.id.desc()))
-    return {"problem": st.applier.problem, "waiting": waiting, "job": job,
-            "nodes": nodes, "ports": ports, "rules": rules, "local_ips": routing.local_ips(),
+    return {"problem": st.applier.problem, "waiting": waiting, "job": job, "backup": backup,
+            "nodes": nodes, "ports": ports, "rules": rules, "dns": dns, "local_ips": routing.local_ips(),
             "pools": pools, "user_count": users, "traffic": sum(v for (d, _), v in moved.items() if d == "port"),
             "settings": [{"key": k, "group": GROUPS[SETTINGS[k].group], "label": SETTINGS[k].label, "help": SETTINGS[k].help,
                           "optional": SETTINGS[k].optional, "value": v, **SETTINGS[k].form} for k, v in values.items()]}
@@ -134,8 +140,6 @@ def _status(n: Node, st: NodeStatus | None) -> dict[str, Any] | None:
 
 @router.put("/settings")
 def settings(request: Request, changes: Annotated[dict[str, Any], Body()]):
-    if extra := [k for k in changes if k not in SHOWN_SETTINGS]:
-        raise ApiError(422, "invalid_setting", "这里不能修改这个设置", extra[0])
     return _change(request, "settings_changed", lambda s: manage.save_settings(
         s, request.app.state.cfg, changes, request.state.actor.name), "修改设置")
 
@@ -241,6 +245,27 @@ def edit_pool(request: Request, pool_id: int, body: PoolIn):
 @router.delete("/pools/{pool_id}")
 def delete_pool(request: Request, pool_id: int):
     return _change(request, "pool_deleted", lambda s: routing.delete_pool(s, pool_id), lambda p: f"删除自动池“{p.name}”")
+
+
+# ---------- DNS servers ----------
+@router.post("/dns")
+def add_dns(request: Request, body: DnsIn):
+    return _change(request, "dns_added", lambda s: routing.save_dns(s, body), lambda d: f"新增 DNS 服务器 {d.address}")
+
+
+@router.put("/dns/{dns_id}")
+def edit_dns(request: Request, dns_id: int, body: DnsIn):
+    return _change(request, "dns_changed", lambda s: routing.save_dns(s, body, dns_id), lambda d: f"修改 DNS 服务器 {d.address}")
+
+
+@router.delete("/dns/{dns_id}")
+def delete_dns(request: Request, dns_id: int):
+    return _change(request, "dns_deleted", lambda s: routing.delete_dns(s, dns_id), lambda d: f"删除 DNS 服务器 {d.address}")
+
+
+@router.put("/dns-order")
+def order_dns(request: Request, body: OrderIn):
+    return _change(request, "dns_ordered", lambda s: routing.order_dns(s, body), "调整 DNS 服务器顺序")
 
 
 # ---------- ports ----------

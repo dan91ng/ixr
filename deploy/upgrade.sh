@@ -95,7 +95,7 @@ trap undo ERR INT TERM HUP
 rm -rf "$APP.new"
 install -d -m 755 "$APP.new"
 cp -r --no-preserve=ownership,timestamps "$here/app/." "$APP.new/"
-cp "$here/lib.sh" "$here/uninstall.sh" "$APP.new/"
+cp "$here/lib.sh" "$here/uninstall.sh" "$here/restore.sh" "$APP.new/"
 chown -R root:root "$APP.new"
 chmod -R u=rwX,go=rX "$APP.new"
 

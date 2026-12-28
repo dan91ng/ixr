@@ -130,18 +130,23 @@ def open_database(cfg: ServerConfig, migrations: Path = MIGRATIONS) -> Database:
 
 
 def upgrade(cfg: ServerConfig, migrations: Path = MIGRATIONS) -> tuple[str | None, str]:
-    """All steps run in one transaction: on failure the database stays as it was."""
     _check_file(cfg.db_path)
     with exclusive(cfg):
-        engine = make_engine(cfg.db_path)
-        try:
-            before = revision(engine)
-            known = {r.revision for r in ScriptDirectory.from_config(alembic_config(migrations)).walk_revisions()}
-            if before not in known:
-                raise DatabaseError(f"数据库结构版本 {before} 比程序新，请使用更新的程序")
-            _migrate(engine, migrations)
-            return before, revision(engine)
-        except DBAPIError as e:
-            raise DatabaseError(f"升级数据库结构失败，数据库保持原样：{e.orig}") from e
-        finally:
-            engine.dispose()
+        return upgrade_file(cfg.db_path, migrations)
+
+
+def upgrade_file(path: Path, migrations: Path = MIGRATIONS, *, wal: bool = True) -> tuple[str | None, str]:
+    """All steps run in one transaction: on failure the database stays as it was."""
+    _check_file(path)
+    engine = make_engine(path, wal=wal)
+    try:
+        before = revision(engine)
+        known = {r.revision for r in ScriptDirectory.from_config(alembic_config(migrations)).walk_revisions()}
+        if before not in known:
+            raise DatabaseError(f"数据库结构版本 {before} 比程序新，请使用更新的程序")
+        _migrate(engine, migrations)
+        return before, revision(engine)
+    except DBAPIError as e:
+        raise DatabaseError(f"升级数据库结构失败，数据库保持原样：{e.orig}") from e
+    finally:
+        engine.dispose()

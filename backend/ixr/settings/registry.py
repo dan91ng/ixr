@@ -215,8 +215,8 @@ _ALL = [
     Spec("security.user_session_hours", "security", "用户登录有效时间（小时）", integer(1, 720)),
     Spec("security.subscription_per_minute", "security", "每个 IP 每分钟订阅请求上限", integer(5, 600)),
 
-    Spec("backup.hour", "backup", "每天自动备份的时间（点）", integer(0, 23), "按系统时区"),
-    Spec("backup.keep", "backup", "保留最近几份备份", integer(1, 90)),
+    Spec("backup.hour", "backup", "每天自动备份的时间（点）", integer(0, 23), "0 到 23，按系统时区"),
+    Spec("backup.keep", "backup", "保留最近几份自动备份", integer(1, 90), "手动生成的备份不会自动删除"),
 
     Spec("ui.page_size", "ui", "每页条数", integer(10, 200)),
 ]

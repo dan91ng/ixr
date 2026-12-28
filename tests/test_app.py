@@ -80,12 +80,14 @@ def test_real_process(make_config):
     for _ in range(2):
         p = subprocess.Popen([sys.executable, "-m", "ixr", "--config", str(f), "serve"], stderr=subprocess.PIPE, text=True)
         try:
-            for _ in range(100):
+            began, body = time.monotonic(), None
+            while p.poll() is None and time.monotonic() < began + 30:  # other tests may be keeping the machine busy
                 try:
                     body = urllib.request.urlopen("http://127.0.0.1:18931/api/health", timeout=2).read()
                     break
                 except OSError:
                     time.sleep(0.1)
+            print(f"answered after {time.monotonic() - began:.1f} s")
             assert body == b'{"status":"ok"}'
             busy = ixr(cfg, "upgrade")
             assert busy.returncode == 1 and "停止面板" in busy.stderr

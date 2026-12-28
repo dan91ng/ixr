@@ -2,7 +2,7 @@
 import { onUnmounted, reactive, ref } from "vue";
 import { ApiError, api, messageOf, session, sleep } from "../shared";
 
-export interface Me { username: string; csrf: string; version: string; panel_name: string; timezone: string; monitor_url: string | null; password_min: number }
+export interface Me { username: string; csrf: string; version: string; panel_name: string; timezone: string; monitor_url: string | null; password_min: number; totp: boolean; recovery_codes: number }
 export interface Node {
   id: number; name: string; enabled: boolean; address: string; port: number; network: string; tls: boolean; probe_port: number | null;
   line_id: number | null; grants: number; traffic: number; status: Status | null;
@@ -16,13 +16,15 @@ export interface Rule {
   id: number; port_id: number | null; name: string; enabled: boolean; match_all: boolean; domains: string[]; ips: string[];
   outlet_type: string; outlet_id: number | null; outlet_ip: string | null;
 }
+export interface Dns { id: number; address: string; domains: string[]; skip_fallback: boolean; enabled: boolean; outlet_type: string; outlet_id: number | null }
 export interface Port { id: number; port: number; alias: string; enabled: boolean; outlet_type: string; outlet_id: number | null; grants: number; traffic: number }
 export interface Setting {
   key: string; group: string; label: string; help: string; optional: boolean; value: any;
   kind: "text" | "number" | "switch" | "choice" | "list" | "numbers"; min?: number; max?: number; options?: string[];
 }
 export interface Overview {
-  problem: string | null; waiting: number; job: number | null; nodes: Node[]; ports: Port[]; pools: Pool[]; rules: Rule[]; local_ips: string[];
+  problem: string | null; waiting: number; job: number | null; nodes: Node[]; ports: Port[]; pools: Pool[]; rules: Rule[]; dns: Dns[]; local_ips: string[];
+  backup: { ready: boolean; last_at: string | null; problem: string | null };
   user_count: number; traffic: number; settings: Setting[];
 }
 interface Question { title: string; text: string; buttons: { value: string; label: string; look?: string }[]; answer: (v: string) => void }

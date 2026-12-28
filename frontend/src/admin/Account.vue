@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { reactive } from "vue";
+import TwoStep from "./TwoStep.vue";
 import { app, call, say, useAction } from "./state";
 
 const f = reactive({ current_password: "", new_password: "", confirm_password: "" });
@@ -22,5 +23,6 @@ const save = () => run(async () => {
       <div v-if="problem" class="problem" role="alert">{{ problem }}</div>
       <button class="btn" :disabled="busy">保存新密码</button>
     </form>
+    <TwoStep />
   </section>
 </template>

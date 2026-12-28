@@ -112,6 +112,23 @@ again 9.9.4; seal; "$work/next/upgrade.sh" >"$work/up" 2>&1 </dev/null; rc=$?; [
 copy "$work/tampered2"; echo >> "$work/tampered2/app/VERSION"
 "$work/tampered2/upgrade.sh" >"$work/up" 2>&1 </dev/null; [ $? = 1 ] && [ "$(cat /opt/ixr/VERSION)" = 9.9.4 ]; check "安装包被改动：拒绝升级" $?
 
+# Backup and restore, with the real services: what was added after the backup is gone again, also in Xray.
+word='only for this test machine'
+"$python" "$here/restore_check.py" make "$password" "$word" >"$work/bk" 2>&1; check "经后台设置备份密码并生成备份" $?; cat "$work/bk" | grep -v '^/' ; bk=$(tail -1 "$work/bk")
+users() { runuser -u ixr -- /usr/bin/python3 -c 'import sqlite3; print(*[r[0] for r in sqlite3.connect("/var/lib/ixr/ixr.db").execute("select username from users where kind = \"normal\" and deleted_at is null order by 1")])'; }
+cp "$bk" "$work/copy.ixrbackup"; chmod 600 "$work/copy.ixrbackup"; had=$(users)
+printf 'wrong password\n' | /opt/ixr/restore.sh "$work/copy.ixrbackup" >"$work/up" 2>&1; [ $? = 1 ] && grep -q 密码不正确 "$work/up" && [ "$(users)" = "$had" ] && [ -z "$(ls /var/lib/ixr/*restore* 2>/dev/null)" ]; check "备份密码不对：不恢复，无改动" $?
+head -c 5000 "$bk" > "$work/cut"; echo "$word" | /opt/ixr/restore.sh "$work/cut" >"$work/up" 2>&1; [ $? = 1 ] && [ "$(users)" = "$had" ]; check "备份不完整：不恢复，无改动" $?
+echo "$word" | /opt/ixr/restore.sh "$work/copy.ixrbackup" >"$work/up" 2>&1; rc=$?; [ $rc = 0 ] && [[ $had == *extra* ]] && [[ $(users) != *extra* ]]; check "从备份恢复" $?; cat "$work/up"
+"$python" "$here/restore_check.py" after "$password" "$word"; check "恢复后备份之后的用户连不上，原来的用户正常" $?
+[ -z "$(ls /var/lib/ixr/*restore* 2>/dev/null)" ] && [ "$(stat -c '%U %a' /var/lib/ixr/backups/before-restore-*.db)" = "ixr 600" ]; check "恢复前的数据库已保存，没有残留文件" $?
+# A start that fails after the exchange: back to the database from before.
+had=$(users); mv /opt/ixr/bin/ixr /opt/ixr/bin/ixr.real
+printf '#!/bin/sh\ncase "$*" in *serve*) [ ! -e /run/ixr-test-fail ] || { rm -f /run/ixr-test-fail.x; exit 1; };; esac\nexec /opt/ixr/bin/ixr.real "$@"\n' > /opt/ixr/bin/ixr; chmod 755 /opt/ixr/bin/ixr
+"$python" "$here/restore_check.py" add "$password" "$word"; had=$(users); touch /run/ixr-test-fail
+(sleep 45; rm -f /run/ixr-test-fail) & echo "$word" | /opt/ixr/restore.sh "$work/copy.ixrbackup" >"$work/up" 2>&1; [ $? = 1 ] && grep -q 已退回原来的数据库 "$work/up" && [[ $had == *extra* ]] && [ "$(users)" = "$had" ]; check "恢复后面板启动失败：自动退回原来的数据库" $?; tail -2 "$work/up"
+rm -f /run/ixr-test-fail; mv -f /opt/ixr/bin/ixr.real /opt/ixr/bin/ixr; systemctl reset-failed ixr-panel.service; systemctl restart ixr-panel.service
+
 logs=$(journalctl -u ixr-panel.service -u ixr-xray.service --since -10min -o cat)
 if grep -qE "$password|Traceback|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-" <<<"$logs"; then check "日志没有密码、UUID 和异常" 1; grep -E "Traceback|Error" <<<"$logs" | head; else check "日志没有密码、UUID 和异常" 0; fi
 

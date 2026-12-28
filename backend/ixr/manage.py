@@ -402,7 +402,12 @@ def save_settings(s: Session, cfg: ServerConfig, changes: dict[str, Any], actor:
         raise ApiError(409, "in_use", "还有开通的线路，不能清空 IX 共享端口", "entry.ix_port")
 
 
+def like(column, typed: str):
+    """Contains what was typed; % and _ are ordinary characters."""
+    word = re.sub(r"([!%_])", r"!\1", typed.strip())
+    return column.like(f"%{word}%", escape="!")
+
+
 def search(q: str):
-    """Filter for the user list; % and _ typed by the user are ordinary characters."""
-    word = re.sub(r"([!%_])", r"!\1", q.strip())
-    return or_(User.username.like(f"%{word}%", escape="!"), User.display_name.like(f"%{word}%", escape="!"))
+    """Filter for the user list."""
+    return or_(like(User.username, q), like(User.display_name, q))

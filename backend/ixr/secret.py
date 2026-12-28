@@ -5,6 +5,9 @@ import os
 import secrets
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from ixr.config import ConfigError
 
 
@@ -31,3 +34,16 @@ def load(path: Path) -> bytes:
     if len(key) != 32:
         raise ConfigError(f"主密钥 {path} 内容不对")
     return key
+
+
+def seal(master: bytes, purpose: bytes, data: bytes) -> bytes:
+    nonce = secrets.token_bytes(12)
+    return nonce + AESGCM(master).encrypt(nonce, data, purpose)
+
+
+def unseal(master: bytes, purpose: bytes, sealed: bytes) -> bytes | None:
+    """None: it was sealed with another key, for example on another server."""
+    try:
+        return AESGCM(master).decrypt(sealed[:12], sealed[12:], purpose)
+    except (InvalidTag, ValueError):
+        return None

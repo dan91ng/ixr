@@ -428,6 +428,14 @@ class Backup(IdMixin, Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class BackupKey(IdMixin, Base):
+    """At most one row. The panel can write backups with it, but not open them: see backup.py."""
+    __tablename__ = "backup_keys"
+    public_key: Mapped[str]
+    private_key: Mapped[dict[str, Any]]  # encrypted with the backup password
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 class Tutorial(IdMixin, Stamped, Base):
     __tablename__ = "tutorials"
     title: Mapped[str]

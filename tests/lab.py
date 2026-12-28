@@ -124,6 +124,12 @@ class _Echo(socketserver.BaseRequestHandler):
                 if data.startswith(b"GET /ip"):  # tells the visitor's address; every node has its own
                     ip = "203.0.113." + self.server.who[-1]
                     self.request.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(ip)}\r\n\r\n{ip}".encode())
+                elif len(data) > 14 and int.from_bytes(data[:2]) == len(data) - 2:  # a DNS query over TCP
+                    ip = bytes([203, 0, 113, int(self.server.who[-1])]) if data[-4:] == b"\0\1\0\1" else b""
+                    end = data.index(b"\0", 14) + 5
+                    answer = b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + ip if ip else b""
+                    reply = data[2:4] + b"\x81\x80\0\1" + bytes([0, bool(ip)]) + bytes(4) + data[14:end] + answer
+                    self.request.sendall(len(reply).to_bytes(2) + reply)
                 elif data.startswith(b"GET "):  # Xray's own latency probe
                     self.request.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 else:

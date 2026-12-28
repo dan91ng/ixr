@@ -315,11 +315,14 @@ def test_interface(cfg, db, admin):
         assert kinds["route.dns_strategy"]["options"] == ["UseIP", "UseIPv4", "UseIPv6"]
         assert kinds["route.hijack_dns"]["kind"] == "switch"
         assert kinds["entry.ix_port"]["kind"] == "number" and kinds["route.exempt_networks"]["kind"] == "list"
-        assert "backup.hour" not in kinds and json.dumps(o)
+        assert kinds["backup.hour"]["value"] == 4 and json.dumps(o)
+        assert o["backup"] == {"ready": False, "last_at": None, "problem": None}
+        assert [(d["address"], d["skip_fallback"]) for d in o["dns"]][1:] == [
+            ("https://1.1.1.1/dns-query", False), ("https://8.8.8.8/dns-query", False)]
         r = c.post("/api/admin/probe", json={})
         assert r.status_code == 409 and r.json()["error"]["message"] == "没有启用的节点"
         r = c.post("/api/admin/rules", json={"name": "x", "outlet_type": "block"})
         assert r.status_code == 422 and r.json()["error"]["field"] == "domains"
-        assert c.put("/api/admin/settings", json={"backup.hour": 3}).status_code == 422
+        assert c.put("/api/admin/settings", json={"backup.hour": 24}).status_code == 422
     with db.write() as s:
         assert store.get(s, "health.interval") == 60

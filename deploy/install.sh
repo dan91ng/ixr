@@ -107,7 +107,7 @@ useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /
 useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ixr-xray
 install -d -m 755 "$APP"
 cp -r --no-preserve=ownership,timestamps "$here/app/." "$APP/"
-cp "$here/lib.sh" "$here/uninstall.sh" "$APP/"
+cp "$here/lib.sh" "$here/uninstall.sh" "$here/restore.sh" "$APP/"
 chown -R root:root "$APP"
 chmod -R u=rwX,go=rX "$APP"
 

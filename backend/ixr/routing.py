@@ -1,17 +1,23 @@
-"""Rules and pools: what an administrator can do to them (F-30 to F-44). Every function runs inside one transaction."""
+"""Rules, pools and DNS servers: what an administrator can do to them (F-30 to F-44).
+
+Every function runs inside one transaction.
+"""
 import ipaddress
 import json
 import re
 import subprocess
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
+from ixr import audit
 from ixr.db.models import DnsServer, Node, Pool, PoolMember, Port, Rule
 from ixr.errors import ApiError
 from ixr.manage import _get, _In, bad, visible_name
+from ixr.settings.registry import host
 
 MAX_ITEMS = 5000
 FILE = r"[A-Za-z0-9_.-]+"
@@ -34,6 +40,15 @@ class PoolIn(_In):
     keyword: str = ""
     member_ids: list[int] = []
     fallback_node_id: int | None = None  # empty: block
+
+
+class DnsIn(_In):
+    address: str
+    domains: str = ""  # as typed; empty: for every name
+    skip_fallback: bool = False  # only for those domains
+    enabled: bool = True
+    outlet_type: str = "pool"
+    outlet_id: int | None = None
 
 
 class OrderIn(_In):
@@ -204,6 +219,9 @@ def save_pool(s: Session, d: PoolIn, pool_id: int | None = None) -> Pool:
     have = set(s.scalars(select(PoolMember.node_id).where(PoolMember.pool_id == p.id)))
     s.execute(delete(PoolMember).where(PoolMember.pool_id == p.id, PoolMember.node_id.in_(have - members)))
     s.add_all(PoolMember(pool_id=p.id, node_id=i) for i in sorted(members - have))
+    if members != have:
+        names = {n.id: n.name for n in s.scalars(select(Node).where(Node.id.in_(have | members)))}
+        audit.also(s, p, "members", *([names[i] for i in sorted(x)] for x in (have, members)))
     s.flush()
     return p
 
@@ -224,3 +242,62 @@ def delete_pool(s: Session, pool_id: int) -> Pool:
     s.delete(p)
     s.flush()
     return p
+
+
+# ---------- DNS servers ----------
+def dns_address(text: str) -> str:
+    """Only kinds whose queries Xray sends through its routing: "localhost" and "https+local" would go out directly."""
+    text = text.strip()
+    wrong = bad("address", "地址格式不对。可以填 IP、tcp://IP:端口 或 https://域名/dns-query")
+    try:
+        if "://" not in text:
+            return str(ipaddress.ip_address(text))
+        u = urlsplit(text)
+        scheme, name, port = u.scheme.lower(), host(u.hostname or ""), u.port
+        if scheme not in ("tcp", "https") or u.username or u.password or u.fragment or port == 0 or not text.isprintable() \
+                or any(c.isspace() for c in text) or len(text) > 500 or (scheme == "tcp" and (u.path or u.query)):
+            raise wrong
+        where = (f"[{name}]" if ":" in name else name) + (f":{port}" if port else "")
+        return f"{scheme}://{where}" + ("" if scheme == "tcp" else (u.path or "/dns-query") + (f"?{u.query}" if u.query else ""))
+    except ValueError:
+        raise wrong from None
+
+
+def _enough_dns(s: Session) -> None:
+    """Without a server Xray would ask the system's resolver, which goes out directly instead of through a node."""
+    s.flush()
+    if s.scalar(select(DnsServer.id).where(DnsServer.enabled, DnsServer.skip_fallback.is_(False)).limit(1)) is None:
+        raise ApiError(409, "last_dns", "至少要保留一个启用的、对所有域名都可用的 DNS 服务器")
+
+
+def save_dns(s: Session, d: DnsIn, dns_id: int | None = None) -> DnsServer:
+    x = _get(s, DnsServer, dns_id, "DNS 服务器") if dns_id else None
+    if d.outlet_type not in ("node", "pool"):
+        raise bad("outlet_type", "DNS 服务器的出口只能是节点或自动池")
+    address, domains = dns_address(d.address), parse_domains(d.domains)
+    if d.skip_fallback and not domains:
+        raise bad("domains", "选择“只用于这些域名”时，请填写域名")
+    to = outlet(s, d.outlet_type, d.outlet_id, local=False)
+    if x is None:
+        x = DnsServer(sort_order=(s.scalar(select(func.max(DnsServer.sort_order))) or 0) + 10)
+        s.add(x)
+    x.address, x.domains, x.skip_fallback, x.enabled = address, domains, d.skip_fallback, d.enabled
+    for k, v in to.items():
+        setattr(x, k, v)
+    _enough_dns(s)
+    return x
+
+
+def delete_dns(s: Session, dns_id: int) -> DnsServer:
+    x = _get(s, DnsServer, dns_id, "DNS 服务器")
+    s.delete(x)
+    _enough_dns(s)
+    return x
+
+
+def order_dns(s: Session, d: OrderIn) -> None:
+    servers = {x.id: x for x in s.scalars(select(DnsServer))}
+    if sorted(d.ids) != sorted(servers):
+        raise ApiError(409, "changed_meanwhile", "DNS 服务器已经有变化，请刷新后再调整顺序")
+    for n, i in enumerate(d.ids, 1):
+        servers[i].sort_order = n * 10
