@@ -66,11 +66,31 @@ done
 not "Xray 用户读不到主密钥" runuser -u ixr-xray -- cat /etc/ixr/secret.key
 not "Xray 用户读不到数据库" runuser -u ixr-xray -- cat /var/lib/ixr/ixr.db
 not "其他用户读不到 Xray 配置" runuser -u nobody -- cat /etc/ixr/xray/config.json
+refuses "没有安装过的机器不能升级" "请用 root" runuser -u nobody -- "$pkg/upgrade.sh"
 is "Xray 用户能读到配置" runuser -u ixr-xray -- cat /etc/ixr/xray/config.json
 "$python" "$here/installed_check.py" "$password"; check "经后台添加、订阅、真实连接" $?
 for u in panel xray; do
   echo "INFO ixr-$u 内存：$(( $(systemctl show -p MemoryCurrent --value ixr-$u.service) / 1048576 )) MB，峰值 $(( $(systemctl show -p MemoryPeak --value ixr-$u.service) / 1048576 )) MB"
 done
+
+# Upgrades: a good one leaves Xray and its connections alone; a bad one, and one cut off half-way, end where they began.
+again() { rm -rf "$work/next"; cp -r "$pkg" "$work/next"; echo "$1" > "$work/next/app/VERSION"; }
+seal() { (cd "$work/next" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS); }
+xray_pid() { systemctl show -p MainPID --value ixr-xray.service; }
+content() { runuser -u ixr -- /usr/bin/python3 -c 'import sqlite3; c = sqlite3.connect("/var/lib/ixr/ixr.db"); print([c.execute(f"select * from {t} order by 1").fetchall() for t in ("nodes", "ports", "users", "grants", "settings", "config_revisions")])' | sha256sum; }
+ids=$(id -u ixr ixr-xray 2>/dev/null; id -u ixr-xray); was=$(xray_pid); data=$(content)
+again 9.9.1; seal; "$work/next/upgrade.sh" >"$work/up" 2>&1 </dev/null; check "升级" $?; tail -3 "$work/up"
+[ "$(cat /opt/ixr/VERSION)" = 9.9.1 ] && [ "$(xray_pid)" = "$was" ] && [ "$(content)" = "$data" ] && [ ! -e /opt/ixr.old ]; check "升级后数据不变、Xray 没有重启" $?
+[ "$(stat -c '%U %a' /var/lib/ixr/backups/before-upgrade-*.db)" = "ixr 600" ]; check "升级前备份了数据库，只有 ixr 能读" $?
+again 9.9.2; printf '#!/bin/sh\necho broken >&2; exit 1\n' > "$work/next/app/bin/ixr"; seal
+"$work/next/upgrade.sh" >"$work/up" 2>&1 </dev/null; [ $? = 1 ] && grep -q 已退回 "$work/up"; check "坏的新版本：升级失败并自动退回" $?
+[ "$(cat /opt/ixr/VERSION)" = 9.9.1 ] && [ "$(content)" = "$data" ] && [ ! -e /opt/ixr.old ] && systemctl is-active --quiet ixr-panel ixr-xray; check "退回后仍是原来的版本和数据" $?
+again 9.9.3; sed -i 's|^wait_for_services .*|kill -KILL $$|' "$work/next/upgrade.sh"; seal
+"$work/next/upgrade.sh" >/dev/null 2>&1 </dev/null; [ -e /opt/ixr.old ]; check "（模拟升级到一半断电）" $?
+again 9.9.4; seal; "$work/next/upgrade.sh" >"$work/up" 2>&1 </dev/null; rc=$?; [ $rc = 0 ] && grep -q 上次升级没有完成 "$work/up" && [ "$(cat /opt/ixr/VERSION)" = 9.9.4 ] && [ "$(content)" = "$data" ]; check "断电后再次升级：先退回再升级" $?; [ $rc = 0 ] || cat "$work/up"
+cp -r "$pkg" "$work/tampered2"; echo >> "$work/tampered2/app/VERSION"
+"$work/tampered2/upgrade.sh" >"$work/up" 2>&1 </dev/null; [ $? = 1 ] && [ "$(cat /opt/ixr/VERSION)" = 9.9.4 ]; check "安装包被改动：拒绝升级" $?
+
 logs=$(journalctl -u ixr-panel.service -u ixr-xray.service --since -10min -o cat)
 if grep -qE "$password|Traceback|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-" <<<"$logs"; then check "日志没有密码、UUID 和异常" 1; grep -E "Traceback|Error" <<<"$logs" | head; else check "日志没有密码、UUID 和异常" 0; fi
 

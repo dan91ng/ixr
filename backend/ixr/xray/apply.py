@@ -1,25 +1,43 @@
-"""Every change goes through Applier.change(): save, then either sync users (A) or restart with a new configuration (B).
+"""Every change goes through Applier.change(): save, then either sync users (A) or queue a restart (B). Spec 8.4.
 
-Spec 8.4. Jobs, revisions and restoring older versions come in stage 3; the two paths stay the same.
+The database is the truth. A change that needs a restart is saved as a pending version; the worker thread puts it in place
+and, if Xray does not come up with it, returns the database and Xray to the last version that worked.
 """
+import copy
 import json
 import logging
 import os
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from ixr import revisions
 from ixr.config import ServerConfig
 from ixr.db.engine import Database
+from ixr.db.models import ConfigRevision, Job
+from ixr.db.types import utcnow
+from ixr.errors import ApiError
+from ixr.settings import store
 from ixr.xray.render import dump, render, structure, users_by_inbound
 from ixr.xray.runtime import Service, SystemdService, Xray, XrayError
 
 log = logging.getLogger("ixr.apply")
-Mode = Literal["none", "users", "restart"]
+Mode = Literal["none", "users", "saved", "restart"]
+When = Literal["ask", "now", "later"]
+
+
+@dataclass
+class Changed[T]:
+    value: T
+    mode: Mode  # saved: waits to be applied together with others; restart: `job` is doing it
+    job: int | None = None
 
 
 class Applier:
@@ -30,33 +48,101 @@ class Applier:
         self.path: Path = cfg.xray.config
         # Exists while a new configuration is being put in place: after a crash it says "do not trust what is running".
         self.marker = cfg.storage.data_dir / "apply.pending"
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # one change or one job at a time
         self.problem: str | None = None  # shown in the panel
         self._sync_failures = 0
-        self._stop = threading.Event()
+        self._stop = False
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
 
     # ---------- changes ----------
-    def change[T](self, work: Callable[[Session], T]) -> tuple[T, Mode]:
-        """Run `work` in one transaction and bring Xray in line. If a restart fails, neither the database nor Xray changes."""
+    def change[T](self, work: Callable[[Session], T], summary: str | Callable[[T], str] = "修改配置", *,
+                  actor: str = "admin", when: When = "now") -> Changed[T]:
+        """Run `work` in one transaction and bring Xray in line. A configuration Xray refuses is not saved at all."""
         with self.lock:
             with self.db.write() as s:
-                result = work(s)
+                before = structure(render(s, self.cfg.xray.api))
+                value = work(s)
                 s.flush()
                 new, old = render(s, self.cfg.xray.api), self._on_disk()
-                restart = self.marker.exists() or old is None or structure(old) != structure(new)
+                broken = old is None or self.marker.exists()
+                in_place = not broken and structure(new) == structure(old)
+                restart = broken or (not in_place and structure(new) != before)
                 if restart:
-                    self._replace(new)
-            if restart:
-                self.problem = None
-                return result, "restart"
-            if new == old:
-                return result, "none"
+                    if when == "ask" and not broken and any(users_by_inbound(old).values()):
+                        raise ApiError(409, "restart_needed", "这项修改需要重启 Xray，现有连接会断开几秒")
+                    self.xray.test(dump(new))
+                rev = revisions.record(s, actor, summary if isinstance(summary, str) else summary(value))
+                if rev:
+                    for g in s.info.get("revoked", []):
+                        g.revoke_revision_id = rev.id
+                if in_place:
+                    revisions.mark_applied(s)
+                job = self._enqueue(s, actor) if restart and when != "later" else None
+            if job:
+                self._wake.set()
+                return Changed(value, "restart", job)
+            if broken:
+                return Changed(value, "saved")
+            # Who may connect changes at once, even while other changes wait for a restart.
             # The change is saved. If Xray cannot be reached now, the check every minute repeats the sync.
-            self._write(dump(new))
-            self._sync_noting_problems(new)
-            return result, "users"
+            synced = self._put_users(old, new)
+            return Changed(value, "saved" if restart else "users" if synced else "none")
 
+    def apply(self, actor: str = "admin") -> int:
+        """Apply what was saved for later, or try again after a failure. Returns the job's number."""
+        with self.lock, self.db.write() as s:
+            if not (revisions.pending(s) or self.marker.exists() or self.problem):
+                raise ApiError(409, "nothing_to_apply", "没有等待应用的修改")
+            job = self._enqueue(s, actor)
+        self._wake.set()
+        return job
+
+    # ---------- jobs ----------
+    @staticmethod
+    def _enqueue(s: Session, actor: str) -> int:
+        """One waiting job is enough for any number of changes: it applies the latest version (F-104)."""
+        job = s.scalar(select(Job).where(Job.queue == "config", Job.state == "queued", Job.dedupe_key == "apply"))
+        if job is None:
+            job = Job(queue="config", kind="apply", dedupe_key="apply", actor=actor)
+            s.add(job)
+        rev = revisions.latest(s)
+        job.revision_id = rev.id if rev else None
+        s.flush()
+        return job.id
+
+    def run_jobs(self) -> None:
+        while not self._stop:
+            with self.lock:
+                with self.db.write() as s:
+                    job = s.scalar(select(Job).where(Job.queue == "config", Job.state == "queued").order_by(Job.id).limit(1))
+                    if job is None:
+                        return
+                    job.state, job.stage, job.started_at = "running", "applying", utcnow()
+                    number = job.id
+                try:
+                    stage, message = self._apply(lambda x, number=number: self._note(number, stage=x))
+                except Exception:
+                    log.exception("应用配置时出错")
+                    stage, message = "restore_failed", "应用时发生内部错误，详情见日志"
+                    self.problem = message
+                self._note(number, stage=stage, message=message, state="succeeded" if stage == "done" else "failed",
+                           finished_at=utcnow())
+
+    def _note(self, number: int, **values) -> None:
+        with self.db.write() as s:
+            s.execute(update(Job).where(Job.id == number).values(**values))
+
+    def prepare(self) -> None:
+        """Before anything else after a start: jobs of the previous run are not repeated, align() does what is needed."""
+        with self.db.write() as s:
+            s.execute(update(Job).where(Job.state.in_(("queued", "running"))).values(
+                state="interrupted", finished_at=utcnow(), message="后端中途停止。启动后已按数据库重新核对 Xray 配置"))
+            s.execute(delete(Job).where(Job.created_at < utcnow() - timedelta(days=store.get(s, "stats.job_days"))))
+            if s.scalar(select(ConfigRevision.id).limit(1)) is None:
+                revisions.record(s, "system", "初始配置")
+
+    # ---------- keeping in line ----------
     def align(self) -> None:
         """At start-up: the database is right, whatever the file and the running Xray say."""
         with self.lock:
@@ -66,15 +152,14 @@ class Applier:
                 old = self._on_disk()
                 if self.marker.exists() or old is None or structure(old) != structure(new) or not self._healthy():
                     log.info("启动时对齐：按数据库重新应用 Xray 配置")
-                    self._replace(new)
+                    stage, message = self._apply(lambda _: None)
+                    if stage != "done":
+                        self.problem = f"启动时应用 Xray 配置失败：{message}"
+                        log.error(self.problem)
                 else:
-                    if old != new:
-                        self._write(dump(new))
-                    self._sync(new)
-                self.problem = None
-            except XrayError as e:
-                self.problem = f"启动时应用 Xray 配置失败：{e}"
-                log.error(self.problem)
+                    self._put_users(old, new)
+                    with self.db.write() as s:
+                        revisions.mark_applied(s)
             except Exception as e:
                 self.problem = f"启动时应用 Xray 配置失败：{e}"
                 log.exception("启动时应用 Xray 配置失败")
@@ -85,34 +170,41 @@ class Applier:
             with self.db.read() as s:
                 new = render(s, self.cfg.xray.api)
             old = self._on_disk()
-            if self.marker.exists() or old is None or structure(old) != structure(new):
-                return  # an earlier restart failed; the problem is already on display
-            if old != new:
-                self._write(dump(new))
-            self._sync_noting_problems(new)
+            if old is not None and not self.marker.exists():  # otherwise a restart failed; the problem is already on display
+                self._put_users(old, new)
 
     # ---------- background thread ----------
     def start(self, interval: float = 60) -> None:
+        self.prepare()
+
         def loop():
             self.align()
-            while not self._stop.wait(interval):
+            due = time.monotonic() + interval
+            while not self._stop:
                 try:
-                    self.check_users()
+                    self.run_jobs()
+                    if time.monotonic() >= due:
+                        due = time.monotonic() + interval
+                        self.check_users()
                 except Exception:
-                    log.exception("核对 Xray 用户时出错")
-        self._thread = threading.Thread(target=loop, name="xray-check", daemon=True)
+                    log.exception("核对 Xray 时出错")
+                self._wake.wait(max(0.0, due - time.monotonic()))
+                self._wake.clear()
+        self._thread = threading.Thread(target=loop, name="xray", daemon=True)
         self._thread.start()
 
     def close(self) -> None:
-        self._stop.set()
+        self._stop = True
+        self._wake.set()
         if self._thread:
-            self._thread.join(timeout=30)
+            self._thread.join(timeout=60)
 
     # ---------- details ----------
     def _on_disk(self) -> dict[str, Any] | None:
         try:
             config = json.loads(self.path.read_bytes())
             structure(config)
+            users_by_inbound(config)
             return config
         except FileNotFoundError:
             return None
@@ -156,37 +248,64 @@ class Applier:
             time.sleep(0.05)
         return False
 
-    def _replace(self, new: dict[str, Any]) -> None:
-        content = dump(new)
-        self.xray.test(content)
-        old = self.path.read_bytes() if self.path.exists() else None
-        self.marker.touch(mode=0o600)
-        self._write(content)
+    def _apply(self, report: Callable[[str], None]) -> tuple[str, str | None]:
+        """Put the database's configuration in place. Returns the final stage (F-105) and what to tell the administrator."""
         try:
-            self.service.restart()
-            if not self._wait_healthy():
-                raise XrayError("Xray 用新配置启动后没有正常工作，可能是端口被占用")
+            with self.db.read() as s:
+                new = render(s, self.cfg.xray.api)
+            self.xray.test(dump(new))
+            self._replace(new)
         except XrayError as e:
-            raise XrayError(f"{e}。{self._restore(old)}") from e
-        self.marker.unlink(missing_ok=True)
+            return self._go_back(e, report)
+        self._finished()
+        return "done", None
 
-    def _restore(self, old: bytes | None) -> str:
+    def _go_back(self, why: XrayError, report: Callable[[str], None]) -> tuple[str, str]:
+        log.warning("新配置没有生效：%s", why)
+        report("restoring")
+        with self.db.write() as s:
+            undone = revisions.roll_back(s)
+            new = render(s, self.cfg.xray.api)
+        if not undone:  # the version that used to work does not work now: trying it a second time would change nothing
+            self.problem = f"Xray 没有正常运行：{why}"
+            return "restore_failed", str(why)
         try:
-            if old is None:
-                self.path.unlink(missing_ok=True)
-                self.service.stop()
-                return "之前没有可用的配置，Xray 已停止"
-            self._write(old)
-            self.service.restart()
-            if self._wait_healthy():
-                self.marker.unlink(missing_ok=True)
-                return "已恢复原来的配置"
-        except XrayError:
-            log.exception("恢复原配置失败")
-        self.problem = "Xray 没有正常运行，请检查服务状态"
-        return "恢复原来的配置也没有成功，Xray 现在不可用"
+            old = self._on_disk()
+            if self.marker.exists() or old is None or structure(old) != structure(new):
+                self._replace(new)
+            else:
+                self._put_users(old, new)
+        except XrayError as e:
+            log.error("恢复上一个版本失败：%s", e)
+            self.problem = "Xray 没有正常运行，请检查服务状态"
+            return "restore_failed", f"{why}。恢复到上一个版本也没有成功，Xray 现在不可用"
+        self._finished()
+        return "rolled_back", f"{why}。已恢复到上一个版本，这次的修改没有生效"
 
-    def _sync_noting_problems(self, config: dict[str, Any]) -> None:
+    def _replace(self, new: dict[str, Any]) -> None:
+        # Stage 6 settles the traffic counters here, before the restart sets them to zero.
+        self.marker.touch(mode=0o600)
+        self._write(dump(new))
+        self.service.restart()
+        if not self._wait_healthy():
+            raise XrayError("Xray 用新配置启动后没有正常工作，可能是端口被占用")
+
+    def _finished(self) -> None:
+        # In this order: a crash in between only costs one more restart.
+        with self.db.write() as s:
+            revisions.mark_applied(s)
+        self.marker.unlink(missing_ok=True)
+        self.problem, self._sync_failures = None, 0
+
+    def _put_users(self, old: dict[str, Any], new: dict[str, Any]) -> bool:
+        """Path A: the running structure stays, only its users become those of `new`. Returns whether the file changed."""
+        wanted = {i["tag"]: i["settings"]["clients"] for i in new["inbounds"] if i["protocol"] == "vmess"}
+        config = copy.deepcopy(old)
+        for i in config["inbounds"]:
+            if i["protocol"] == "vmess":
+                i["settings"]["clients"] = wanted.get(i["tag"], [])
+        if config != old:
+            self._write(dump(config))
         try:
             self._sync(config)
         except XrayError as e:
@@ -198,6 +317,7 @@ class Applier:
             if self._sync_failures >= 3:
                 self.problem = None
             self._sync_failures = 0
+        return config != old
 
     def _sync(self, config: dict[str, Any]) -> None:
         inbounds = {i["tag"]: i for i in config["inbounds"]}

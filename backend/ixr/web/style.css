@@ -17,6 +17,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 label { display: block; margin: 8px 0; } label.check { display: inline-block; margin: 4px 14px 4px 0; }
 .muted { color: var(--muted); } .bad { color: var(--bad); }
 .banner { padding: 10px 14px; border: 1px solid #f0b4ae; background: #fef3f2; color: var(--bad); border-radius: 6px; margin-bottom: 16px; }
+.banner { display: flex; gap: 12px; align-items: center; justify-content: space-between; } .banner.wait { border-color: #b9cdea; background: #eff5fd; color: inherit; }
 dialog { border: 1px solid var(--line); border-radius: 8px; width: min(640px, 94vw); padding: 18px; } dialog::backdrop { background: rgb(16 24 40 / .4); }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 14px; }
 .end { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

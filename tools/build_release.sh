@@ -27,8 +27,8 @@ exec /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, "/opt/ixr/site");
 EOF
 chmod 755 "$pkg/app/bin/ixr" "$pkg/app/bin/xray"
 echo "$version" > "$pkg/app/VERSION"
-cp "$root"/deploy/{install.sh,uninstall.sh,lib.sh,ixr-panel.service,ixr-xray.service,50-ixr.rules} "$pkg/"
-chmod 755 "$pkg/install.sh" "$pkg/uninstall.sh"
+cp "$root"/deploy/{install.sh,upgrade.sh,uninstall.sh,lib.sh,ixr-panel.service,ixr-xray.service,50-ixr.rules} "$pkg/"
+chmod 755 "$pkg/install.sh" "$pkg/upgrade.sh" "$pkg/uninstall.sh"
 # Windows line endings would break the scripts and units (B-14).
 if grep -rlI $'\r' "$pkg" --include='*.sh' --include='*.service' --include='*.rules' --include=ixr --include='*.py'; then
   echo "CRLF line endings in the files above" >&2; exit 1

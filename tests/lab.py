@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import socket
 import socketserver
 import ssl
@@ -62,6 +63,38 @@ class XrayProcess:
 
     def pid(self) -> int:
         return self.p.pid if self.p and self.p.poll() is None else 0
+
+
+class PidFileService:
+    """An Xray that outlives the panel, like the one systemd runs. Its process number is kept in a file."""
+
+    def __init__(self, config: Path, file: Path):
+        self.config, self.file, self.starts = config, file, 0
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+    def start(self) -> None:
+        # Through a shell that exits at once, so the process belongs to nobody here and leaves no zombie.
+        out = subprocess.run(["/bin/sh", "-c", 'setsid "$0" run -c "$1" >/dev/null 2>&1 & echo $!', XRAY, self.config],
+                             env=ENV, capture_output=True, text=True, check=True).stdout
+        self.file.write_text(out)
+        self.starts += 1
+
+    def stop(self) -> None:
+        if pid := self.pid():
+            os.kill(pid, signal.SIGKILL)
+            until(lambda: not self.pid(), 5, 0.01)
+
+    def pid(self) -> int:
+        try:
+            pid = int(self.file.read_text())
+            line = Path(f"/proc/{pid}/cmdline").read_bytes()
+            state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+        except (OSError, ValueError):
+            return 0
+        return pid if state != "Z" and str(self.config).encode() in line else 0
 
 
 class _Echo(socketserver.BaseRequestHandler):

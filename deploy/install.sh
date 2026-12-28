@@ -149,34 +149,8 @@ systemctl daemon-reload
 systemctl enable --quiet $UNITS
 systemctl start ixr-panel.service
 
-ok=0
-probe_host=$listen; case $listen in 0.0.0.0) probe_host=127.0.0.1 ;; ::) probe_host=::1 ;; esac
-for _ in $(seq 60); do
-  if /usr/bin/python3 - "$probe_host" "$port" <<'EOF' && systemctl is-active --quiet ixr-xray.service; then ok=1; break; fi
-import http.client, sys
-c = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=3)
-try:
-    c.request("GET", "/api/health")
-    # 401: asks for the password. 403: accepts only the proxy. Both mean the panel is up.
-    sys.exit(c.getresponse().status not in (200, 401, 403))
-except OSError:
-    sys.exit(1)
-EOF
-  sleep 0.5
-done
-[ $ok = 1 ] || { say "新服务没有在 30 秒内正常工作" >&2; undo; }
-
-if [ $old = 1 ]; then
-  after=$(old_system_state)
-  if [ "$before" != "$after" ]; then
-    systemctl stop $UNITS
-    trap - ERR
-    say "旧系统的状态与安装前不一致，已停止新服务。变化如下：" >&2
-    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
-    exit 2
-  fi
-  say "旧系统的状态与安装前一致"
-fi
+wait_for_services "$listen" "$port" || { say "新服务没有在 30 秒内正常工作" >&2; undo; }
+[ $old = 0 ] || verify_old_system 安装
 trap - ERR INT TERM HUP
 say "安装完成。面板监听 $listen:$port"
 say "访问密码（只显示这一次）：$password"

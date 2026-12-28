@@ -8,6 +8,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 from http.client import HTTPConnection
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests"))
@@ -24,10 +25,15 @@ def http(method, path, body=None, headers=None):
     return r, r.read().decode()
 
 
-def api(method, path, body=None):
-    r, text = http(method, "/api/admin" + path, None if body is None else json.dumps(body), {"Content-Type": "application/json"})
-    assert r.status == 200, (method, path, r.status, text)
-    return json.loads(text)
+def api(method, path, body=None, wait=True):
+    r, text = http(method, "/api/admin" + path + ("" if method == "GET" else "?apply=now"), None if body is None else json.dumps(body), {"Content-Type": "application/json"})
+    assert r.status in (200, 202), (method, path, r.status, text)
+    answer = json.loads(text)
+    if r.status == 202 and wait:
+        while (job := api("GET", f"/jobs/{answer['job']}"))["state"] in ("queued", "running"):
+            time.sleep(0.1)
+        assert job["stage"] == "done", job
+    return answer
 
 
 def main_pid(unit):
@@ -75,6 +81,27 @@ try:
         assert b.go("bob | IX | n2") == "blocked" and ask(s) == "node1"
     assert main_pid("ixr-xray.service") == pid
     print("users changed, Xray kept its process number", pid)
+
+    # Kill the real panel in the middle of applying; systemd starts it again and everything has to agree afterwards.
+    late = {"port": free_port(), "alias": "late", "outlet_type": "node", "outlet_id": nodes[1]}
+    job = api("POST", "/ports", late, wait=False)["job"]
+    subprocess.run(["systemctl", "kill", "-s", "KILL", "ixr-panel.service"], check=True)
+    end = time.time() + 40
+    while True:
+        try:
+            state = api("GET", "/overview")
+            if state["waiting"] == 0 and state["job"] is None and not pathlib.Path("/var/lib/ixr/apply.pending").exists():
+                break
+        except OSError:
+            pass
+        assert time.time() < end, "the panel did not recover"
+        time.sleep(0.2)
+    print("killed while applying: job", api("GET", f"/jobs/{job}")["state"])
+    assert state["problem"] is None and [p["alias"] for p in state["ports"] if p["id"] != port] == ["late"]
+    api("PUT", f"/users/{alice}", {"username": "alice", "port_ids": [port, next(p["id"] for p in state["ports"] if p["id"] != port)]})
+    c = Client(d, links(alice))
+    clients.append(c)
+    assert c.go("alice | IXR | late") == "node1" and c.go("alice | IXR | main") == "node3"
 finally:
     for x in clients:
         x.close()

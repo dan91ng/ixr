@@ -1,16 +1,18 @@
 """/api/admin: what the (still very plain) admin page uses.
 
-Changes are applied before the answer is sent; `applied` says what happened: none / users / restart.
-Queued jobs with a number to poll (spec section 6) come with stage 3.
+Every change takes `?apply=`: now; later (save only, apply together with others); or nothing, which answers 409
+`restart_needed` without saving if people would be disconnected. `applied` in the answer: none / users / saved / restart.
+With `restart` the status is 202 and `job` is the number to poll at /jobs/{id}.
 """
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
-from ixr import __version__, manage, subscription, vmess
-from ixr.db.models import Grant, Line, Node, Pool, Port, User
+from ixr import __version__, manage, revisions, subscription, vmess
+from ixr.db.models import ConfigRevision, Grant, Job, Line, Node, Pool, Port, User
 from ixr.db.types import utcnow
 from ixr.errors import ApiError
 from ixr.manage import NodeIn, PortIn, UserIn
@@ -23,9 +25,14 @@ router = APIRouter(prefix="/api/admin")
 SHOWN_SETTINGS = ["system.panel_name", "system.public_url", "entry.ixr_address", "entry.ix_address", "entry.ix_port"]
 
 
-def _change(request: Request, work) -> dict[str, Any]:
-    result, mode = request.app.state.applier.change(work)
-    return {"id": getattr(result, "id", None), "applied": mode, "problem": request.app.state.applier.problem}
+def _change(request: Request, work, summary) -> JSONResponse:
+    when = request.query_params.get("apply", "ask")
+    if when not in ("ask", "now", "later"):
+        raise ApiError(422, "invalid_input", "apply 只能是 now 或 later", "apply")
+    applier = request.app.state.applier
+    done = applier.change(work, summary, when=when)
+    answer = {"id": getattr(done.value, "id", None), "applied": done.mode, "job": done.job, "problem": applier.problem}
+    return JSONResponse(answer, 202 if done.job else 200)
 
 
 @router.get("/overview")
@@ -50,7 +57,10 @@ def overview(request: Request):
         pools = [{"id": p.id, "name": p.name} for p in s.scalars(select(Pool).order_by(Pool.id))]
         values = store.get_many(s, SHOWN_SETTINGS)
         users = s.scalar(select(func.count()).select_from(User).where(User.deleted_at.is_(None), User.kind == "normal"))
-    return {"version": __version__, "csrf": request.state.csrf, "problem": st.applier.problem, "nodes": nodes, "ports": ports,
+        waiting = revisions.pending(s)
+        job = s.scalar(select(Job.id).where(Job.queue == "config", Job.state.in_(("queued", "running"))).order_by(Job.id.desc()))
+    return {"version": __version__, "csrf": request.state.csrf, "problem": st.applier.problem, "waiting": waiting, "job": job,
+            "nodes": nodes, "ports": ports,
             "pools": pools, "user_count": users,
             "settings": [{"key": k, "label": SETTINGS[k].label, "help": SETTINGS[k].help, "value": v,
                           "number": k == "entry.ix_port"} for k, v in values.items()]}
@@ -60,7 +70,7 @@ def overview(request: Request):
 def settings(request: Request, changes: Annotated[dict[str, Any], Body()]):
     if extra := [k for k in changes if k not in SHOWN_SETTINGS]:
         raise ApiError(422, "invalid_setting", "这里不能修改这个设置", extra[0])
-    return _change(request, lambda s: manage.save_settings(s, request.app.state.cfg, changes))
+    return _change(request, lambda s: manage.save_settings(s, request.app.state.cfg, changes), "修改设置")
 
 
 # ---------- nodes and lines ----------
@@ -88,17 +98,19 @@ def one_node(request: Request, node_id: int):
 
 @router.post("/nodes")
 def add_node(request: Request, body: NodeIn):
-    return _change(request, lambda s: manage.save_node(s, request.app.state.cfg, body))
+    return _change(request, lambda s: manage.save_node(s, request.app.state.cfg, body),
+                   lambda n: f"新增节点“{n.name}”")
 
 
 @router.put("/nodes/{node_id}")
 def edit_node(request: Request, node_id: int, body: NodeIn):
-    return _change(request, lambda s: manage.save_node(s, request.app.state.cfg, body, node_id))
+    return _change(request, lambda s: manage.save_node(s, request.app.state.cfg, body, node_id),
+                   lambda n: f"修改节点“{n.name}”")
 
 
 @router.delete("/nodes/{node_id}")
 def delete_node(request: Request, node_id: int, confirm: bool = False):
-    return _change(request, lambda s: manage.delete_node(s, node_id, confirm))
+    return _change(request, lambda s: manage.delete_node(s, node_id, confirm), lambda n: f"删除节点“{n.name}”")
 
 
 class LineIn(BaseModel):
@@ -107,23 +119,26 @@ class LineIn(BaseModel):
 
 @router.put("/nodes/{node_id}/line")
 def line(request: Request, node_id: int, body: LineIn, confirm: bool = False):
-    return _change(request, lambda s: manage.set_line(s, node_id, body.enabled, confirm))
+    return _change(request, lambda s: manage.set_line(s, node_id, body.enabled, confirm),
+                   lambda n: f"{'开通' if body.enabled else '关闭'}线路“{n.name}”")
 
 
 # ---------- ports ----------
 @router.post("/ports")
 def add_port(request: Request, body: PortIn):
-    return _change(request, lambda s: manage.save_port(s, request.app.state.cfg, body))
+    return _change(request, lambda s: manage.save_port(s, request.app.state.cfg, body),
+                   lambda p: f"新增端口“{p.alias}”")
 
 
 @router.put("/ports/{port_id}")
 def edit_port(request: Request, port_id: int, body: PortIn):
-    return _change(request, lambda s: manage.save_port(s, request.app.state.cfg, body, port_id))
+    return _change(request, lambda s: manage.save_port(s, request.app.state.cfg, body, port_id),
+                   lambda p: f"修改端口“{p.alias}”")
 
 
 @router.delete("/ports/{port_id}")
 def delete_port(request: Request, port_id: int, confirm: bool = False):
-    return _change(request, lambda s: manage.delete_port(s, port_id, confirm))
+    return _change(request, lambda s: manage.delete_port(s, port_id, confirm), lambda p: f"删除端口“{p.alias}”")
 
 
 # ---------- users ----------
@@ -164,22 +179,22 @@ def one_user(request: Request, user_id: int):
 
 @router.post("/users")
 def add_user(request: Request, body: UserIn):
-    return _change(request, lambda s: manage.save_user(s, body))
+    return _change(request, lambda s: manage.save_user(s, body), "新增用户")
 
 
 @router.put("/users/{user_id}")
 def edit_user(request: Request, user_id: int, body: UserIn):
-    return _change(request, lambda s: manage.save_user(s, body, user_id))
+    return _change(request, lambda s: manage.save_user(s, body, user_id), "修改用户")
 
 
 @router.delete("/users/{user_id}")
 def delete_user(request: Request, user_id: int):
-    return _change(request, lambda s: manage.delete_user(s, user_id))
+    return _change(request, lambda s: manage.delete_user(s, user_id), "删除用户")
 
 
 @router.post("/users/{user_id}/token")
 def reset_token(request: Request, user_id: int):
-    return _change(request, lambda s: manage.reset_token(s, user_id))
+    return _change(request, lambda s: manage.reset_token(s, user_id), "重置订阅链接")
 
 
 class UuidIn(BaseModel):
@@ -188,4 +203,44 @@ class UuidIn(BaseModel):
 
 @router.post("/grants/{grant_id}/uuid")
 def new_uuid(request: Request, grant_id: int, body: UuidIn):
-    return _change(request, lambda s: manage.new_uuid(s, grant_id, body.uuid))
+    return _change(request, lambda s: manage.new_uuid(s, grant_id, body.uuid), "更换 UUID")
+
+
+# ---------- applying and versions ----------
+@router.post("/apply", status_code=202)
+def apply(request: Request):
+    return {"applied": "restart", "job": request.app.state.applier.apply()}
+
+
+@router.get("/jobs/{job_id}")
+def job(request: Request, job_id: int):
+    with request.app.state.db.read() as s:
+        j = s.get(Job, job_id)
+        if j is None:
+            raise ApiError(404, "not_found", "任务已不存在")
+        return {"id": j.id, "state": j.state, "stage": j.stage, "message": j.message, "revision": j.revision_id,
+                "created_at": j.created_at, "finished_at": j.finished_at}
+
+
+@router.get("/revisions")
+def all_revisions(request: Request):
+    with request.app.state.db.read() as s:
+        current = revisions.latest(s, "applied")
+        c = ConfigRevision
+        rows = s.execute(select(c.id, c.created_at, c.actor, c.summary, c.state).order_by(c.id.desc())).all()
+        return {"current": current.id if current else None, "revisions": [dict(r._mapping) for r in rows]}
+
+
+@router.post("/revisions/{revision_id}/restore")
+def restore(request: Request, revision_id: int, confirm: bool = False):
+    def work(s):
+        rev = s.get(ConfigRevision, revision_id)
+        if rev is None:
+            raise ApiError(404, "not_found", "这个版本已不存在")
+        revisions.restore(s, rev.snapshot)
+        lost = revisions.lost_grants(s)
+        if lost and not confirm:
+            names = "、".join(dict.fromkeys(f"{'端口' if g.kind == 'port' else '线路'}“{g.target_name}”" for g in lost))
+            raise ApiError(409, "confirm_needed", f"恢复后 {names} 将不可用，会解除 {len(lost)} 条授权")
+        manage.revoke(lost, f"恢复到版本 {revision_id}，目标不存在")
+    return _change(request, work, f"恢复到版本 {revision_id}")

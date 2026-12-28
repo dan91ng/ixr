@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from ixr.config import ServerConfig
 from ixr.db.models import DnsServer, Grant, Line, Node, Pool, PoolMember, Port, Rule, User
@@ -204,9 +204,10 @@ def _active(s: Session, **target) -> list[Grant]:
 def revoke(grants: list[Grant], reason: str) -> None:
     for g in grants:
         g.active, g.revoked_at, g.revoke_reason = False, utcnow(), reason
+        object_session(g).info.setdefault("revoked", []).append(g)  # noted on the version, so a rollback can undo it
 
 
-def delete_node(s: Session, node_id: int, confirmed: bool) -> None:
+def delete_node(s: Session, node_id: int, confirmed: bool) -> Node:
     n = _get(s, Node, node_id, "节点")
     if used := _where_node_is_used(s, n):
         raise ApiError(409, "in_use", "节点正在被使用，请先修改：" + "、".join(used))
@@ -218,9 +219,10 @@ def delete_node(s: Session, node_id: int, confirmed: bool) -> None:
         line.deleted_at = utcnow()
     s.execute(delete(PoolMember).where(PoolMember.node_id == n.id))
     n.deleted_at = utcnow()
+    return n
 
 
-def set_line(s: Session, node_id: int, enabled: bool, confirmed: bool) -> None:
+def set_line(s: Session, node_id: int, enabled: bool, confirmed: bool) -> Node:
     n = _get(s, Node, node_id, "节点")
     line = s.scalar(select(Line).where(Line.node_id == n.id, Line.deleted_at.is_(None)))
     if enabled:
@@ -236,6 +238,7 @@ def set_line(s: Session, node_id: int, enabled: bool, confirmed: bool) -> None:
         _confirm(confirmed, len(grants), "关闭这条线路")
         revoke(grants, f"线路“{line.display_name or n.name}”已关闭")
         line.enabled = False
+    return n
 
 
 # ---------- ports ----------
@@ -259,13 +262,14 @@ def save_port(s: Session, cfg: ServerConfig, d: PortIn, port_id: int | None = No
     return p
 
 
-def delete_port(s: Session, port_id: int, confirmed: bool) -> None:
+def delete_port(s: Session, port_id: int, confirmed: bool) -> Port:
     p = _get(s, Port, port_id, "端口")
     grants = _active(s, port_id=p.id)
     _confirm(confirmed, len(grants), "删除这个端口")
     revoke(grants, f"端口“{p.alias}”已删除")
     s.execute(delete(Rule).where(Rule.port_id == p.id))
     p.deleted_at = utcnow()
+    return p
 
 
 # ---------- users and grants ----------
@@ -308,10 +312,11 @@ def _set_grants(s: Session, u: User, d: UserIn) -> None:
     s.flush()
 
 
-def delete_user(s: Session, user_id: int) -> None:
+def delete_user(s: Session, user_id: int) -> User:
     u = _get(s, User, user_id, "用户")
     revoke(_active(s, user_id=u.id), "用户已删除")
     u.deleted_at = utcnow()
+    return u
 
 
 def reset_token(s: Session, user_id: int) -> User:

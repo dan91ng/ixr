@@ -1,4 +1,4 @@
-# Shared by install.sh and uninstall.sh. Every path and name the new system owns is listed here and nowhere else.
+# Shared by install.sh, upgrade.sh and uninstall.sh. Every path and name the new system owns is listed here and nowhere else.
 APP=/opt/ixr
 DATA=/var/lib/ixr
 CONF=/etc/ixr
@@ -20,6 +20,37 @@ old_system_state() {
   # Listening sockets that are not ours, without process names (workers come and go) and without the short-lived
   # UDP sockets a running Xray opens for its own traffic.
   ss -lntuH | awk '{n = split($5, a, ":"); if ($1 != "udp" || a[n] < 32768) print $1, $5}' | grep -vE "[:.](${OUR_PORTS:-none})\$" | sort -u
+}
+
+# Waits until the panel answers and Xray runs. Arguments: listen address, port.
+wait_for_services() {
+  local host=$1 _
+  case $host in 0.0.0.0) host=127.0.0.1 ;; ::) host=::1 ;; esac
+  for _ in $(seq 60); do
+    if /usr/bin/python3 - "$host" "$2" <<'EOF' && systemctl is-active --quiet ixr-xray.service; then return 0; fi
+import http.client, sys
+c = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=3)
+try:
+    c.request("GET", "/api/health")
+    # 401: asks for the password. 403: accepts only the proxy. Both mean the panel is up.
+    sys.exit(c.getresponse().status not in (200, 401, 403))
+except OSError:
+    sys.exit(1)
+EOF
+    sleep 0.5
+  done
+  return 1
+}
+
+# Compares with $before; if the old system changed, stops the new one and ends with 2.
+verify_old_system() {
+  local after; after=$(old_system_state)
+  [ "$before" != "$after" ] || { say "旧系统的状态与$1前一致"; return 0; }
+  systemctl stop $UNITS
+  trap - ERR INT TERM HUP
+  say "旧系统的状态与$1前不一致，已停止新服务。变化如下：" >&2
+  diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
+  exit 2
 }
 
 remove_program() {

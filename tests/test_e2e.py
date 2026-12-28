@@ -35,10 +35,17 @@ class Panel:
         until(lambda: not (cfg.storage.data_dir / "apply.pending").exists())
         client.headers["X-CSRF-Token"] = client.get("/api/admin/overview").json()["csrf"]
 
-    def __call__(self, method, path, body=None, status=200):
-        r = self.http.request(method, "/api/admin" + path, json=body)
-        assert r.status_code == status, r.text
-        return r.json()
+    def __call__(self, method, path, body=None, status=200, stage="done"):
+        """Sends a request; if that starts a job, waits for its end."""
+        r = self.http.request(method, "/api/admin" + path, json=body, params={"apply": "now"} if method != "GET" else None)
+        if r.status_code != 202:
+            assert r.status_code == status, r.text
+            return r.json()
+        answer = r.json()
+        path = f"/jobs/{answer['job']}"
+        answer["job"] = until(lambda: (j := self("GET", path))["state"] not in ("queued", "running") and j, 30)
+        assert answer["job"]["stage"] == stage, answer
+        return answer
 
     @property
     def overview(self):
@@ -201,9 +208,9 @@ def test_refused_change_leaves_everything_as_it_was(ready, clients, db):
         thief.bind(("0.0.0.0", 0))
         wanted = thief.getsockname()[1]
         started = time.monotonic()
-        r = ready("POST", "/ports", {"port": wanted, "alias": "late"}, status=409)
+        r = ready("POST", "/ports", {"port": wanted, "alias": "late"}, stage="rolled_back")
         assert time.monotonic() - started < 8  # everybody is offline meanwhile
-    assert "已恢复原来的配置" in r["error"]["message"]
+    assert r["job"]["state"] == "failed" and "已恢复到上一个版本" in r["job"]["message"]
     assert len(ready.overview["ports"]) == 1 and ready.cfg.xray.config.read_bytes() == before
     assert not (ready.cfg.storage.data_dir / "apply.pending").exists()
     assert c.go(ALICE[1]) == "node1" and ready.overview["problem"] is None
@@ -219,11 +226,40 @@ def test_start_up_repairs_a_wrong_or_missing_file(ready, clients, tmp_path):
         damage(ready.cfg.xray.config)
         starts = ready.service.starts
         a.align()
-        assert a.problem is None and ready.service.starts == starts + 1
+        assert a.problem is None and not a.marker.exists() and ready.service.starts == starts + 1
         assert ready.cfg.xray.config.read_bytes() == good and c.go(ALICE[1]) == "node1"
     a.align()
     assert ready.service.starts == starts + 1  # nothing wrong: no restart
     db.close()
+
+
+def test_versions_through_the_interface(ready, clients):
+    """Ask, save for later, apply, look at the versions, go back."""
+    def raw(method, path, body=None, **params):
+        return ready.http.request(method, "/api/admin" + path, json=body, params=params)
+    pid = ready.service.pid()
+    port = {"port": free_port(), "alias": "second", "outlet_type": "block"}
+    r = raw("POST", "/ports", port)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "restart_needed" and len(ready.overview["ports"]) == 1
+    second = raw("POST", "/ports", port, apply="later").json()
+    assert second["applied"] == "saved" and ready.overview["waiting"] == 1 and ready.service.pid() == pid
+    ready("POST", "/apply")
+    assert ready.overview["waiting"] == 0 and ready.overview["job"] is None and ready.service.pid() != pid
+    ready("PUT", f"/users/{ready.bob}", {"username": "bob", "port_ids": [second["id"]]})
+
+    versions = ready("GET", "/revisions")
+    top, before = versions["revisions"][:2]
+    assert versions["current"] == top["id"] and top["summary"] == "新增端口“second”" and top["state"] == "applied"
+    assert "snapshot" not in top
+    r = raw("POST", f"/revisions/{before['id']}/restore", apply="now")
+    assert r.status_code == 409 and "端口“second”" in r.json()["error"]["message"]
+    r = raw("POST", f"/revisions/{before['id']}/restore", apply="now", confirm="true")
+    until(lambda: ready("GET", f"/jobs/{r.json()['job']}")["state"] == "succeeded")
+    assert len(ready.overview["ports"]) == 1 and [g["kind"] for g in ready("GET", f"/users/{ready.bob}")["grants"]] == ["line"]
+    assert clients(ready.links(ready.bob)).go("bob | IX | 节点 2") == "node2"
+    ready("POST", "/revisions/9999/restore", status=404)
+    ready("GET", "/jobs/9999", status=404)
+    assert ready("POST", "/apply", status=409)["error"]["code"] == "nothing_to_apply"
 
 
 def test_subscription_formats(ready):

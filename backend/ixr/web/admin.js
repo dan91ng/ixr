@@ -2,7 +2,9 @@
 // Plain stage-2 page; replaced by the Vue interface later. Everything is inserted as text, never as HTML.
 const $ = (id) => document.getElementById(id);
 const STATUS = { active: "正常", disabled: "已停用", expired: "已到期", quota_exhausted: "流量用完" };
-const APPLIED = { none: "已保存", users: "已保存，用户立即生效，没有断开连接", restart: "已保存，Xray 已重启生效" };
+const APPLIED = { none: "已保存", users: "已保存，用户立即生效，没有断开连接", saved: "已保存，等待应用" };
+const STAGES = { queued: "排队中", applying: "正在重启 Xray 并检查", restoring: "新配置没有生效，正在恢复上一个版本" };
+const VERSION_STATE = { pending: "等待应用", applied: "已生效", rolled_back: "已回滚" };
 let state = null, page = 1;
 
 function el(tag, props = {}, ...kids) {
@@ -24,20 +26,58 @@ async function api(method, path, body) {
   if (!r.ok) throw Object.assign(new Error(data.error?.message || `请求失败（${r.status}）`), { code: data.error?.code });
   return data;
 }
+function choose(text) {
+  $("choice-text").textContent = text;
+  $("choice").returnValue = ""; $("choice").showModal();
+  return new Promise((done) => { $("choice").onclose = () => done($("choice").returnValue); });
+}
+// The server says when a change needs a question; nothing has been saved by then.
 async function change(method, path, body) {
+  const q = new URLSearchParams();
   let result;
-  try { result = await api(method, path, body); }
-  catch (e) {
-    if (e.code !== "confirm_needed" || !confirm(e.message + "。确定继续吗？")) throw e;
-    result = await api(method, path + "?confirm=true", body);
+  for (;;) {
+    try { result = await api(method, path + (q.size ? "?" + q : ""), body); break; }
+    catch (e) {
+      if (e.code === "confirm_needed" && !q.has("confirm")) {
+        if (!confirm(e.message + "。确定继续吗？")) throw e;
+        q.set("confirm", "true");
+      } else if (e.code === "restart_needed" && !q.has("apply")) {
+        const when = await choose(e.message + "。");
+        if (!when) throw e;
+        q.set("apply", when);
+      } else throw e;
+    }
   }
-  toast(result.problem || APPLIED[result.applied]);
+  if (result.job) await follow(result.job);
+  else toast(result.problem || APPLIED[result.applied]);
   await refresh();
   return result;
 }
+let following = null;
+async function follow(id) {
+  following = id;
+  try {
+    for (;;) {
+      let job;
+      // The panel itself may be restarting; keep asking.
+      try { job = await api("GET", `/jobs/${id}`); } catch (e) { if (e.code) throw e; await sleep(1000); continue; }
+      if (!["queued", "running"].includes(job.state)) {
+        if (job.state === "succeeded") toast("已保存，Xray 已重启生效");
+        else { toast(job.message); if (job.state === "failed") throw Object.assign(new Error(job.message), { done: true }); }
+        return;
+      }
+      toast(STAGES[job.stage] || "正在应用");
+      await sleep(500);
+    }
+  } finally { following = null; }
+}
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 const guard = (fn) => async (ev) => {
   const b = ev?.currentTarget; if (b) b.disabled = true;
-  try { await fn(); } catch (e) { if (e.code !== "confirm_needed") toast(e.message); }
+  try { await fn(); } catch (e) {
+    if (e.done) await refresh().catch(() => {});
+    if (!["confirm_needed", "restart_needed"].includes(e.code)) toast(e.message);
+  }
   finally { if (b) b.disabled = false; }
 };
 const button = (text, fn, cls = "") => el("button", { type: "button", textContent: text, className: cls, onclick: guard(fn) });
@@ -83,7 +123,7 @@ function ask(title, fields, onSave, extra = []) {
   $("form").onsubmit = async (ev) => {
     ev.preventDefault(); save.disabled = true; message.textContent = "正在保存并应用…"; message.className = "muted";
     try { await onSave(read()); $("dialog").close(); }
-    catch (e) { message.textContent = e.message; message.className = "bad"; }
+    catch (e) { if (e.done) await refresh().catch(() => {}); message.textContent = e.message; message.className = "bad"; }
     finally { save.disabled = false; }
   };
   if (!$("dialog").open) $("dialog").showModal();
@@ -178,7 +218,9 @@ async function refresh() {
   state = await api("GET", "/overview");
   const conf = Object.fromEntries(state.settings.map((s) => [s.key, s]));
   $("panel").textContent = conf["system.panel_name"].value; $("version").textContent = state.version;
-  $("problem").hidden = !state.problem; $("problem").textContent = state.problem || "";
+  $("problem").hidden = !state.problem; $("problem-text").textContent = state.problem || "";
+  $("waiting").hidden = !state.waiting || !!state.job; $("waiting-text").textContent = `有 ${state.waiting} 项修改已保存但还没有生效，应用时现有连接会断开几秒。`;
+  if (state.job && !following) follow(state.job).then(refresh, (e) => { toast(e.message); return refresh(); });
   $("settings").replaceChildren(...state.settings.map((s) => el("label", { title: s.help }, s.label,
     el("input", { id: s.key, type: s.number ? "number" : "text", value: s.value ?? "", placeholder: s.help }))));
   table("nodes", ["名称", "地址", "传输", "状态", "线路", "授权", ""], state.nodes.map((n) => [
@@ -190,8 +232,16 @@ async function refresh() {
   table("ports", ["端口", "别名", "默认出口", "状态", "授权", ""], state.ports.map((p) => [p.port, p.alias, outlet(p), p.enabled ? "启用" : "停用", p.grants, [
     button("编辑", () => portForm(p)),
     button("删除", async () => { if (confirm(`删除端口“${p.alias}”？`)) await change("DELETE", `/ports/${p.id}`); }, "danger")]]), "还没有端口");
-  await refreshUsers();
+  await Promise.all([refreshUsers(), refreshRevisions()]);
 }
+async function refreshRevisions() {
+  const r = await api("GET", "/revisions");
+  table("revisions", ["版本", "时间", "内容", "状态", ""], r.revisions.map((v) => [v.id, new Date(v.created_at).toLocaleString("zh-CN"), v.summary,
+    v.id === r.current ? "正在使用" : VERSION_STATE[v.state], v.id === r.current ? [] : [
+      button("恢复到此版本", async () => { if (confirm(`恢复到版本 ${v.id}？之后的配置修改会被撤销，用户不受影响。`)) await change("POST", `/revisions/${v.id}/restore`); })]]), "还没有版本");
+}
+const applyNow = guard(async () => { const r = await api("POST", "/apply"); await follow(r.job); await refresh(); });
+$("apply").onclick = applyNow; $("retry").onclick = applyNow;
 $("save-settings").onclick = guard(() => change("PUT", "/settings", Object.fromEntries(state.settings.map((s) => {
   const v = $(s.key).value.trim();
   return [s.key, v === "" ? null : s.number ? Number(v) : v];
