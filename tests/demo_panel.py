@@ -8,6 +8,7 @@ import random
 import signal
 import subprocess
 import sys
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from conftest import PASSWORD, TOML
 from ixr import config, logs, manage, passwords, secret
 from ixr.app import create_app
 from ixr.db import lifecycle
-from ixr.db.models import Admin, Grant, Line, TrafficDaily, TrafficHourly
+from ixr.db.models import Admin, Grant, Line, TrafficDaily, TrafficHourly, User
 from ixr.db.types import utcnow
 from ixr.manage import NodeIn, PortIn, UserIn
 from ixr.settings import store
@@ -82,6 +83,10 @@ def serve(d: Path, port: int, probe: int) -> None:
                                        line_ids=list(s.scalars(select(Line.id)))))
         s.flush()
         usage(s)
+        old = User(username="old-credentials", display_name="旧系统凭证", kind="system", sub_token="0" * 64)
+        s.add(old)
+        s.flush()
+        s.add(Grant(user_id=old.id, kind="port", target_name=p.alias, port_id=p.id, uuid=str(uuid.uuid4())))
     db.close()
     # What the pages need to add one more node.
     (d / "spare.json").write_text(json.dumps(landing[0] | {"free": free_port()}))

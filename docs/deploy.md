@@ -88,7 +88,20 @@ HTTPS 由反向代理提供，参考 `deploy/nginx.example.conf`。订阅网址�
 - 换服务器：在新机器上先用 `install.sh` 安装，再执行 `restore.sh`。主密钥不在备份里，所以两步验证和 Telegram 令牌要重新设置。
 - 升级前的数据库副本 `before-upgrade-*.db` **没有加密**，保留最近 3 份，不要外传。
 
-## 7. 卸载
+## 7. 从旧系统导入数据
+
+只能导入刚安装好的空系统，而且只导入一次；对旧数据只读不写。要么全部导入，要么什么都不改。
+
+1. 安装新版（第 3 节），不要在后台添加任何内容，然后停掉面板：`systemctl stop ixr-panel`。
+2. 把旧系统的 `users.db`（用 `sqlite3` 的 `.backup` 复制，不要直接拷贝正在使用的文件）、`state.json`、`outbounds.json`、`ix_legacy.json`、`ix_routes.json`、`export.json`、`admin_password_hash` 放进一个只有 `ixr` 用户能读的目录，例如 `/var/lib/ixr/old`。
+3. `runuser -u ixr -- /opt/ixr/bin/ixr import-old /var/lib/ixr/old`，看完它列出的说明。
+4. 删除这个目录，再 `systemctl start ixr-panel`。
+
+保持不变：用户名、密码、后台密码、订阅网址里的凭证、全部 UUID、端口号、额度、到期时间、累计流量。旧流量不分方向，全部记作下载。
+不属于任何用户、但仍然能用的旧凭证放进“旧系统凭证”，在用户管理页底部，可以停用。
+新版没有的功能（例如 IX 全局规则、不验证证书的节点）会让导入停下并说明原因。
+
+## 8. 卸载
 
     /opt/ixr/uninstall.sh            # 保留数据库和主密钥
     /opt/ixr/uninstall.sh --purge    # 连数据一起删除，不能撤销

@@ -72,5 +72,6 @@
     ixr --config server.toml init     # 只在首次安装时
     ixr --config server.toml serve
     ixr --config server.toml upgrade  # 换新版本后，先停面板
+    ixr --config server.toml import-old 目录  # 导入旧系统的数据，见 docs/deploy.md
 
 加表或加字段：改 `backend/ixr/db/models.py`，再加一个迁移文件；新增设置必须在迁移里写入初始值。

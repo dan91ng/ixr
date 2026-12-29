@@ -37,9 +37,9 @@ report() {  # waits for everything started so far
   done
 }
 # In three steps, or the many Xrays and browsers keep each other waiting until something times out:
-# most tests; then the pages and the memory; then the package.
+# most tests; then the pages, the memory and the import, whose checks all start a real Xray; then the package.
 early=(); late=()
-for f in "${files[@]}"; do case $f in *test_pages.py|*test_memory.py) late+=("$f") ;; *) early+=("$f") ;; esac; done
+for f in "${files[@]}"; do case $f in *test_pages.py|*test_memory.py|*test_import_old.py) late+=("$f") ;; *) early+=("$f") ;; esac; done
 run() {
  for f in "$@"; do
   n=$(basename "$f" .py); x=""; case $n in test_e2e) x="-n 5" ;; test_apply) x="-n 4" ;; test_app|test_auth|test_system) x="-n 3" ;; test_pages) x="-n 2" ;; esac

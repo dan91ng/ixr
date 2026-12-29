@@ -123,7 +123,7 @@ ACTIONS = {
     "apply_requested": "应用配置", "apply_failed": "应用配置失败", "version_restored": "恢复配置版本",
     "backup_password_set": "设置备份密码", "backup_password_changed": "更换备份密码", "backup_made": "生成备份",
     "backup_failed": "自动备份失败", "backup_downloaded": "下载备份", "backup_deleted": "删除备份",
-    "backup_restored": "从备份恢复",
+    "backup_restored": "从备份恢复", "old_data_imported": "导入旧系统数据",
     "telegram_set": "设置 Telegram 机器人", "telegram_removed": "移除 Telegram 机器人", "telegram_tested": "发送测试通知",
 }
 TABLES = {"users": "用户", "grants": "授权", "nodes": "节点", "lines": "线路", "ports": "端口", "rules": "规则",

@@ -371,6 +371,7 @@ def _rows(s: Session, users: list[User]) -> list[dict[str, Any]]:
 
 
 NORMAL = (User.deleted_at.is_(None), User.kind == "normal")
+SYSTEM = (User.deleted_at.is_(None), User.kind == "system")  # keep credentials from before there were user accounts
 
 
 @router.get("/users-summary")
@@ -391,7 +392,8 @@ def users(request: Request, q: str = "", page: int = 1):
         total = s.scalar(select(func.count()).select_from(User).where(*where))
         rows = s.scalars(select(User).where(*where).order_by(User.username, User.id)
                          .limit(size).offset((max(1, page) - 1) * size)).all()
-        return {"total": total, "page_size": size, "users": _rows(s, rows)}
+        others = s.scalars(select(User).where(*SYSTEM, manage.search(q)).order_by(User.id)).all()
+        return {"total": total, "page_size": size, "users": _rows(s, rows), "system": _rows(s, others)}
 
 
 @router.get("/users/{user_id}")
@@ -407,14 +409,15 @@ def one_user(request: Request, user_id: int):
             note = str(e)
         if not base:
             note = note or "还没有填写面板公网地址"
-        return {**_rows(s, [u])[0], "enabled": u.enabled, "note": note, "has_password": u.password_hash is not None,
+        return {**_rows(s, [u])[0], "enabled": u.enabled, "note": note, "system": u.kind == "system",
+                "has_password": u.password_hash is not None,
                 "created_at": u.created_at, "last_login_at": u.last_login_at,
                 "expires_local": u.expires_at.astimezone(zone).strftime("%Y-%m-%dT%H:%M") if u.expires_at else None,
                 "reset_mode": u.reset_mode, "reset_value": u.reset_value, "next_reset_at": u.next_reset_at,
                 "total_bytes": u.total_up + u.total_down,
                 "port_ids": [g.port_id for g in grants if g.kind == "port"],
                 "line_ids": [g.line_id for g in grants if g.kind == "line"],
-                "subscriptions": subscription.urls(base, u),
+                "subscriptions": subscription.urls(base, u) if u.kind == "normal" else {},
                 "grants": [{"id": g.id, "target": manage.target_name(s, g), "kind": g.kind,
                             "total_bytes": g.total_up + g.total_down,
                             **links.get(g.id, {})} for g in grants]}

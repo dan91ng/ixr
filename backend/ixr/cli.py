@@ -8,7 +8,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from ixr import __version__, audit, auth, backup, config, logs, passwords, secret, totp
+from ixr import __version__, audit, auth, backup, config, import_old, logs, passwords, secret, totp
 from ixr.db import lifecycle
 from ixr.db.engine import DatabaseError
 from ixr.db.models import Admin
@@ -80,6 +80,11 @@ def cmd_restore_commit(cfg, _):
     print(backup.commit_restore(cfg) or "")
 
 
+def cmd_import_old(cfg, args):
+    for line in import_old.run(cfg, args.folder):
+        print(line)
+
+
 def cmd_check(cfg, _):
     secret.load(cfg.storage.secret_key_file)
     lifecycle.open_database(cfg).close()
@@ -120,6 +125,9 @@ def main(argv: list[str] | None = None) -> None:
     c.set_defaults(run=cmd_restore_prepare)
     c = sub.add_parser("restore-commit", help="换上准备好的数据库（先停止面板）；输出原数据库现在的位置")
     c.set_defaults(run=cmd_restore_commit)
+    c = sub.add_parser("import-old", help="把旧系统的数据导入刚安装好的空系统（先停止面板）；只读取旧数据")
+    c.add_argument("folder", type=Path, help="旧系统的数据目录，或它的副本")
+    c.set_defaults(run=cmd_import_old)
     sub.add_parser("check", help="检查配置文件和数据库").set_defaults(run=cmd_check)
     args = p.parse_args(argv)
     try:

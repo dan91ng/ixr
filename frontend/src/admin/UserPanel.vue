@@ -66,7 +66,7 @@ onMounted(load);
       </details>
       <div class="actions top-space">
         <button type="button" class="btn ghost" :disabled="busy" @click="clear">清零流量</button>
-        <button type="button" class="btn ghost" :disabled="busy" @click="token">重置订阅链接</button>
+        <button v-if="!user.system" type="button" class="btn ghost" :disabled="busy" @click="token">重置订阅链接</button>
         <button type="button" class="btn red" :disabled="busy" @click="remove">删除用户</button>
       </div>
     </template>

@@ -226,6 +226,22 @@ def test_from_node_to_user(admin, visit, site):
     expect(portal.locator(".nodes h3")).to_have_text(["carol | IXR | 备用口"])
 
 
+def test_old_credentials(admin):
+    page = admin
+    go(page, "用户管理")
+    row = page.get_by_role("row").filter(has_text="@old-credentials")
+    expect(page.get_by_role("row").filter(has_text="@alice")).to_have_count(1)
+    expect(row).to_have_count(0)
+    page.get_by_role("button", name="显示旧系统凭证（1）").click()
+    row.get_by_role("button", name="编辑").click()
+    expect(page.get_by_text("单个节点链接（1）")).to_be_visible()
+    expect(page.get_by_role("button", name="重置订阅链接")).to_have_count(0)
+    page.get_by_label("启用用户").last.uncheck()
+    page.get_by_role("button", name="保存用户设置").click()
+    said(page, "没有断开任何连接")
+    expect(row.locator(".status")).to_have_text("已停用")
+
+
 def test_rules_and_pools(admin):
     page = admin
     go(page, "自动选路")
